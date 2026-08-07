@@ -25,7 +25,21 @@
 - Use `net.runelite.api.gameval` package constants — `ItemID`, `InterfaceID`, `ObjectID`, etc. Never hardcode magic numbers when gameval constants can be used instead.
 - Use `LinkBrowser` to open URLs, not `java.awt.Desktop`
 - When looking up Widgets, pass the component ID from gamevals (eg `client.getWidget(InterfaceID.DomEndLevelUi.LOOT_VALUE)`) - do not manually combine interface + component child IDs.
+- Use current Widget APIs with `ComponentID` or gameval `InterfaceID` constants; do not use deprecated `WidgetInfo` or `WidgetID` surfaces.
+- Do not use `ManagementFactory`, `RuntimeMXBean`, or inspect JVM arguments to detect development/debug mode; use RuneLite's injected `@Named("developerMode")` flag.
 - Use of Java reflection is forbidden.
+
+## Input Handling
+
+- Do not use `KeyboardFocusManager` or `KeyEventDispatcher` for plugin hotkeys; use RuneLite input APIs such as `KeyManager` and `KeyListener`.
+- Never capture or consume plugin hotkeys on the login screen or before the user is logged into the game.
+- Treat input implementations that bypass normal RuneLite input handling as release blockers until verified.
+
+## Data Sources
+
+- Prefer RuneLite-provided data first: `net.runelite.api.gameval` constants, enums, client APIs, and the RuneLite source tree.
+- Use the Old School RuneScape Wiki to look up canonical game data when needed, especially names, IDs, locations, drop sources, and other content reference details.
+- When a wiki lookup conflicts with RuneLite-exposed constants or in-client behavior, treat RuneLite/client-observed behavior as authoritative for plugin implementation and verify the discrepancy before coding around it.
 
 ## HTTP & JSON
 
@@ -55,9 +69,13 @@
 - Do not commit build artifacts — no `.class` files, `out/` directories, or `.tmp` directories.
 - `build.gradle` must target Java 11** and match the structure of the example-plugin template.
 - Retain a permissive license, such as BSD-2.
+- Keep the final packaged plugin JAR below the 10 MB Plugin Hub distribution limit. At 5 MB, 7.5 MB, and 9.5 MB, inspect the largest packaged entries and remove or optimize unnecessary resources before proceeding.
+- Load packaged resources with `Class.getResourceAsStream()`; do not assume resources have usable filesystem paths or file URLs.
+- Avoid adding dependencies. Any non-transitive dependency must use the Plugin Hub dependency-verification workflow and verified cryptographic hashes.
 
 ## Resources & Assets
 
+- Never name a sidepanel or runtime classpath icon `icon.png`. Generic classpath resource names can collide with other plugins and display the wrong icon; use a plugin-specific name such as `your_plugin_name_icon.png`. This does not prohibit RuneLite's repository-root `icon.png` used for the Plugin Hub listing.
 - Optimize icon PNGs. Java loads images at full resolution in memory (`width × height × 4` bytes), so a seemingly small file can use significant memory.
 - Ensure PNGs are actually PNGs — do not rename JPEGs or ICOs to `.png`.
 
@@ -73,7 +91,8 @@ You cannot verify plugin behavior yourself. Even if you have screen-capture or c
 
 After completing a task, do not declare it done. Instead:
 
-1. Offer to launch RuneLite for the user by running `./gradlew run` from the plugin's root directory.
+1. Run `./gradlew.bat test` after code changes and `./gradlew.bat clean test` before release; review compiler warnings, especially deprecated RuneLite API usage.
+2. Offer to launch RuneLite for the user by running `./gradlew.bat run` from the plugin's root directory.
 2. Instruct the user to follow the "Using Jagex Accounts" instructions found at https://github.com/runelite/runelite/wiki/Using-Jagex-Accounts to login to the development client.
 3. Tell the user *what to test* — the specific behavior you changed, the golden path, and any edge cases worth exercising.
 4. Wait for the user to confirm the feature works in-game before considering the task complete. A clean JVM start is not a passing test.
