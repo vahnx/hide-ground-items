@@ -1,8 +1,11 @@
 package com.hidegrounditems;
 
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
+import net.runelite.client.config.Keybind;
 
 @ConfigGroup("hide-ground-items")
 public interface HideGroundItemsConfig extends Config
@@ -37,6 +40,16 @@ public interface HideGroundItemsConfig extends Config
 	default boolean removeHiddenItemsFromSearch()
 	{
 		return true;
+	}
+
+	@ConfigItem(
+		keyName = "revealHiddenItemsHotkey",
+		name = "Reveal hidden items hotkey",
+		description = "Show all ground items and list controls while held"
+	)
+	default Keybind revealHiddenItemsHotkey()
+	{
+		return new Keybind(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK);
 	}
 
 }

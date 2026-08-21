@@ -3,8 +3,14 @@ package com.hidegrounditems;
 import java.awt.Color;
 import java.awt.Composite;
 import java.awt.Dimension;
+import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
+import java.awt.Rectangle;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.inject.Inject;
 import net.runelite.api.ItemLayer;
@@ -13,6 +19,7 @@ import net.runelite.api.Perspective;
 import net.runelite.api.TileItem;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.client.ui.overlay.components.TextComponent;
 import net.runelite.client.ui.overlay.Overlay;
 import net.runelite.client.ui.overlay.OverlayPosition;
 
@@ -21,6 +28,7 @@ final class HideGroundItemsModelOverlay extends Overlay
 	private static final double DEFAULT_JAGEX_BRIGHTNESS = 0.8d;
 
 	private final HideGroundItemsPlugin plugin;
+	private final TextComponent textComponent = new TextComponent();
 
 	@Inject
 	HideGroundItemsModelOverlay(HideGroundItemsPlugin plugin)
@@ -37,6 +45,7 @@ final class HideGroundItemsModelOverlay extends Overlay
 		Set<TileItem> items = plugin.getTrackedGroundItems();
 		for (TileItem item : items)
 		{
+			boolean hiddenIgnoringReveal = plugin.isHiddenIgnoringReveal(item);
 			if (plugin.isHidden(item))
 			{
 				continue;
@@ -54,14 +63,112 @@ final class HideGroundItemsModelOverlay extends Overlay
 				continue;
 			}
 
-			drawModel(graphics, model, layer);
+			if (hiddenIgnoringReveal && plugin.isRevealHiddenItemsHotkeyPressed())
+			{
+				continue;
+			}
+			else
+			{
+				drawModel(graphics, model, layer);
+			}
+		}
+		if (plugin.isRevealHiddenItemsHotkeyPressed())
+		{
+			renderRevealLabels(graphics);
+		}
+		else
+		{
+			plugin.clearRevealItemHitboxes();
 		}
 		return null;
 	}
 
+	private void renderRevealLabels(Graphics2D graphics)
+	{
+		List<HideGroundItemsPlugin.RevealItemHitbox> hitboxes = new ArrayList<>();
+		Map<WorldPoint, Integer> offsets = new HashMap<>();
+		FontMetrics fontMetrics = graphics.getFontMetrics();
+		net.runelite.api.Point mousePosition = plugin.getClient().getMouseCanvasPosition();
+
+		for (TileItem item : plugin.getTrackedGroundItems())
+		{
+			ItemLayer layer = plugin.getItemLayer(item);
+			if (layer == null)
+			{
+				continue;
+			}
+
+			LocalPoint localLocation = layer.getLocalLocation();
+			WorldPoint worldLocation = layer.getWorldLocation();
+			if (localLocation == null || worldLocation == null)
+			{
+				continue;
+			}
+
+			String label = plugin.getGroundItemDisplayName(item);
+			int offset = offsets.compute(worldLocation, (ignored, value) -> value == null ? 0 : value + 1);
+			net.runelite.api.Point textPoint = Perspective.getCanvasTextLocation(
+				plugin.getClient(), graphics, localLocation, label, layer.getHeight() + 20);
+			if (textPoint == null)
+			{
+				continue;
+			}
+
+			int textX = textPoint.getX();
+			int textY = textPoint.getY() - (15 * offset);
+			int textWidth = fontMetrics.stringWidth(label);
+			int textHeight = fontMetrics.getHeight();
+			Rectangle textBounds = new Rectangle(textX - 2, textY - textHeight - 2,
+				textWidth + 4, textHeight + 4);
+			Rectangle actionBounds = new Rectangle(textBounds.x + textBounds.width + 2,
+				textY - (8 + textHeight) / 2, 8, 8);
+			boolean remove = plugin.isGlobalHiddenItem(item.getId());
+			boolean hovered = mousePosition != null && actionBounds.contains(
+				mousePosition.getX(), mousePosition.getY());
+
+			if (hovered)
+			{
+				graphics.setColor(new Color(30, 30, 30, 220));
+				graphics.fillRect(textBounds.x - 2, textBounds.y - 2,
+					textBounds.width + actionBounds.width + 6, textBounds.height + 4);
+			}
+
+			textComponent.setText(label);
+			textComponent.setPosition(textX, textY);
+			textComponent.setColor(remove ? Color.GRAY : Color.WHITE);
+			textComponent.setOutline(true);
+			textComponent.render(graphics);
+			drawActionBox(graphics, actionBounds, remove, hovered);
+			hitboxes.add(new HideGroundItemsPlugin.RevealItemHitbox(actionBounds,
+				item.getId(), remove));
+		}
+
+		plugin.setRevealItemHitboxes(hitboxes);
+	}
+
+	private static void drawActionBox(Graphics2D graphics, Rectangle bounds, boolean remove, boolean hovered)
+	{
+		graphics.setColor(Color.BLACK);
+		graphics.drawRect(bounds.x + 1, bounds.y + 1, bounds.width, bounds.height);
+		graphics.setColor(hovered ? Color.WHITE : (remove ? Color.RED : Color.GREEN));
+		graphics.draw(bounds);
+		if (remove)
+		{
+			graphics.fillRect(bounds.x + 2, bounds.y + 3, bounds.width - 3, 2);
+		}
+		else
+		{
+			graphics.drawLine(bounds.x + 2, bounds.y + bounds.height / 2,
+				bounds.x + bounds.width - 2, bounds.y + bounds.height / 2);
+			graphics.drawLine(bounds.x + bounds.width / 2, bounds.y + 2,
+				bounds.x + bounds.width / 2, bounds.y + bounds.height - 2);
+		}
+	}
+
 	private void renderBoundarySelection(Graphics2D graphics)
 	{
-		if (!plugin.isBoundarySelectionActive())
+		boolean selecting = plugin.isBoundarySelectionActive();
+		if (!selecting && !plugin.isProfileEditing())
 		{
 			return;
 		}
@@ -69,27 +176,44 @@ final class HideGroundItemsModelOverlay extends Overlay
 		Composite oldComposite = graphics.getComposite();
 		graphics.setComposite(java.awt.AlphaComposite.getInstance(java.awt.AlphaComposite.SRC_OVER, 0.45f));
 		graphics.setColor(new Color(255, 210, 40, 130));
-		for (HideGroundItemsPlugin.TileCoordinate tile : plugin.getBoundarySelectionPreviewTiles())
+		Set<HideGroundItemsPlugin.TileCoordinate> previewTiles = selecting
+			? plugin.getBoundarySelectionPreviewTiles()
+			: plugin.getProfileDraftBoundaryPreviewTiles();
+		for (HideGroundItemsPlugin.TileCoordinate tile : previewTiles)
 		{
 			drawTile(graphics, tile, false);
 		}
 
 		graphics.setComposite(java.awt.AlphaComposite.getInstance(java.awt.AlphaComposite.SRC_OVER, 0.95f));
 		graphics.setColor(new Color(255, 225, 60));
-		java.util.List<HideGroundItemsPlugin.TileCoordinate> vertices = plugin.getBoundarySelectionVertices();
-		for (HideGroundItemsPlugin.TileCoordinate vertex : vertices)
+		if (selecting)
 		{
-			drawTile(graphics, vertex, true);
+			java.util.List<HideGroundItemsPlugin.TileCoordinate> vertices = plugin.getBoundarySelectionVertices();
+			for (HideGroundItemsPlugin.TileCoordinate vertex : vertices)
+			{
+				drawTile(graphics, vertex, true);
+			}
+			for (int index = 1; index < vertices.size(); index++)
+			{
+				drawBoundaryLine(graphics, vertices.get(index - 1), vertices.get(index));
+			}
 		}
-		for (int index = 1; index < vertices.size(); index++)
+		else
 		{
-			drawBoundaryLine(graphics, vertices.get(index - 1), vertices.get(index));
+			for (java.util.List<HideGroundItemsPlugin.TileCoordinate> polygon
+				: plugin.getProfileDraftBoundary().polygons)
+			{
+				for (int index = 1; index < polygon.size(); index++)
+				{
+					drawBoundaryLine(graphics, polygon.get(index - 1), polygon.get(index));
+				}
+				if (polygon.size() >= 3)
+				{
+					drawBoundaryLine(graphics, polygon.get(polygon.size() - 1), polygon.get(0));
+				}
+			}
 		}
-		if (vertices.size() >= 3)
-		{
-			drawBoundaryLine(graphics, vertices.get(vertices.size() - 1), vertices.get(0));
-		}
-		HideGroundItemsPlugin.TileCoordinate hovered = plugin.getHoveredBoundaryTile();
+		HideGroundItemsPlugin.TileCoordinate hovered = selecting ? plugin.getHoveredBoundaryTile() : null;
 		if (hovered != null)
 		{
 			graphics.setColor(new Color(255, 245, 140));
@@ -98,19 +222,45 @@ final class HideGroundItemsModelOverlay extends Overlay
 			{
 				graphics.drawPolygon(tilePolygon);
 			}
+
+			// Show the next polygon edge before the click. Besides making the
+			// drawing interaction clearer, this gives immediate feedback about
+			// which tile RuneLite resolved beneath the cursor.
+			java.util.List<HideGroundItemsPlugin.TileCoordinate> vertices = plugin.getBoundarySelectionVertices();
+			if (selecting && !vertices.isEmpty() && !hovered.equals(vertices.get(vertices.size() - 1)))
+			{
+				graphics.setColor(new Color(255, 245, 140, 220));
+				drawBoundaryLine(graphics, vertices.get(vertices.size() - 1), hovered);
+			}
 		}
 
 		graphics.setComposite(oldComposite);
+		if (!selecting)
+		{
+			return;
+		}
+
 		int x = plugin.getClient().getViewportXOffset() + 10;
-		int y = plugin.getClient().getViewportYOffset() + 20;
+		int y = plugin.getClient().getViewportYOffset() + 52;
+		String[] instructionLines = {
+			plugin.isBoundaryPolygonMode()
+				? "LEFT-CLICK tiles | ENTER finish | ESC cancel"
+				: "LEFT-CLICK Tiles | SHIFT-CLICK rectangle | ENTER finish | ESC cancel"
+		};
+		int textWidth = 0;
+		for (String line : instructionLines)
+		{
+			textWidth = Math.max(textWidth, graphics.getFontMetrics().stringWidth(line));
+		}
+		int boxWidth = textWidth + 12;
+		int boxHeight = instructionLines.length * 15 + 8;
 		graphics.setColor(new Color(30, 30, 30, 220));
-		graphics.fillRoundRect(x - 5, y - 15, 450, 22, 6, 6);
+		graphics.fillRoundRect(x - 6, y - 16, boxWidth, boxHeight, 6, 6);
 		graphics.setColor(new Color(255, 225, 60));
-		String instruction = plugin.isEditingExistingBoundary()
-			? "Edit tiles: click to toggle | Ctrl-click tile | Shift-click rectangle | Enter finish | Esc cancel"
-			: "Tile selection: click polygon vertices | Ctrl-click tile | Shift-click rectangle | Enter finish | Esc cancel";
-		graphics.drawString(instruction,
-			x, y);
+		for (int index = 0; index < instructionLines.length; index++)
+		{
+			graphics.drawString(instructionLines[index], x, y + index * 15);
+		}
 	}
 
 	private void drawBoundaryLine(Graphics2D graphics, HideGroundItemsPlugin.TileCoordinate first,
@@ -153,10 +303,17 @@ final class HideGroundItemsModelOverlay extends Overlay
 		}
 
 		WorldPoint worldPoint = new WorldPoint(tile.x, tile.y, tile.plane);
-		for (WorldPoint localPoint : WorldPoint.toLocalInstance(plugin.getClient().getTopLevelWorldView(), worldPoint))
+		net.runelite.api.WorldView worldView = plugin.getClient().getTopLevelWorldView();
+		if (worldView.getInstanceTemplateChunks() == null
+			&& !WorldPoint.isInScene(worldView, worldPoint.getX(), worldPoint.getY()))
+		{
+			return null;
+		}
+
+		for (WorldPoint localPoint : WorldPoint.toLocalInstance(worldView, worldPoint))
 		{
 			LocalPoint localLocation = LocalPoint.fromWorld(
-				plugin.getClient().getTopLevelWorldView(), localPoint.getX(), localPoint.getY());
+				worldView, localPoint.getX(), localPoint.getY());
 			if (localLocation != null)
 			{
 				Polygon polygon = Perspective.getCanvasTilePoly(plugin.getClient(), localLocation);

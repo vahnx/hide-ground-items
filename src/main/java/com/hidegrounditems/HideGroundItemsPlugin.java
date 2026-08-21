@@ -8,9 +8,10 @@ import com.google.gson.reflect.TypeToken;
 import com.google.inject.Provides;
 import java.awt.Color;
 import java.awt.Graphics2D;
-import java.awt.Point;
 import java.awt.Polygon;
+import java.awt.Point;
 import java.awt.image.BufferedImage;
+import java.awt.geom.Line2D;
 import java.io.IOException;
 import java.io.InputStream;
 import java.awt.event.KeyEvent;
@@ -22,14 +23,15 @@ import java.util.Comparator;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.inject.Inject;
-import javax.inject.Named;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
@@ -67,6 +69,7 @@ import net.runelite.client.input.KeyListener;
 import net.runelite.client.input.KeyManager;
 import net.runelite.client.input.MouseAdapter;
 import net.runelite.client.input.MouseManager;
+import net.runelite.client.util.HotkeyListener;
 import net.runelite.client.util.Text;
 import net.runelite.client.util.WildcardMatcher;
 
@@ -84,12 +87,6 @@ public class HideGroundItemsPlugin extends Plugin
 	private static final String SAVED_PROFILE_REGIONS_CONFIG_KEY = "savedProfileRegions";
 	private static final String SAVED_PROFILE_BOUNDARIES_CONFIG_KEY = "savedProfileBoundaries";
 	private static final String ACTIVE_PROFILE_CONFIG_KEY = "activeProfile";
-	private static final String ARAXYTE_DEMO_JSON = "{"
-		+ "\"format\":1,"
-		+ "\"name\":\"Araxytes\","
-		+ "\"hiddenItemIds\":[199,201,203,209,554,555,556,557,1301,1371,5104,5106,5321,5323],"
-		+ "\"regionIds\":[14745]"
-		+ "}";
 	@Inject
 	private Client client;
 
@@ -105,9 +102,6 @@ public class HideGroundItemsPlugin extends Plugin
 	@Inject
 	private Gson gson;
 
-	@Inject
-	@Named("developerMode")
-	private boolean developerMode;
 
 	@Inject
 	private PluginManager pluginManager;
@@ -136,15 +130,17 @@ public class HideGroundItemsPlugin extends Plugin
 	private NavigationButton navigationButton;
 	private volatile Set<Integer> hiddenItemIds = Collections.emptySet();
 	private volatile Set<Integer> globalHiddenItemIds = Collections.emptySet();
-	private volatile String activeProfileName;
+	private volatile Set<String> activeProfileNames = Collections.emptySet();
 	private volatile Set<Integer> activeProfileItemIds = Collections.emptySet();
-	private volatile Set<Integer> activeProfileRegionIds = Collections.emptySet();
+	private volatile List<ActiveProfileData> activeProfiles = Collections.emptyList();
 	private volatile Set<Integer> profileDraftItemIds;
+	private volatile boolean profileDraftIsNew;
 	private volatile boolean profileEditing;
+	private volatile String profileEditingName;
+	private volatile boolean showProfileHiddenItemsWhileEditing = true;
 	private volatile Map<String, Set<Integer>> savedProfiles = Collections.emptyMap();
 	private volatile Map<String, Set<Integer>> savedProfileRegions = Collections.emptyMap();
 	private volatile Map<String, ProfileBoundary> savedProfileBoundaries = Collections.emptyMap();
-	private volatile ProfileBoundary activeProfileBoundary = ProfileBoundary.empty();
 	private volatile Set<Integer> pendingHiddenItemIds;
 	private boolean hiddenItemIdsLoaded;
 	private boolean savedProfilesLoaded;
@@ -163,6 +159,7 @@ public class HideGroundItemsPlugin extends Plugin
 	private final Map<ItemLayer, Set<TileItem>> itemsByLayer = new ConcurrentHashMap<>();
 	private volatile List<ItemSearchResult> searchableItems;
 	private volatile ProfileBoundary profileDraftBoundary;
+	private volatile Set<TileCoordinate> profileDraftBoundaryPreviewTiles = Collections.emptySet();
 	private volatile boolean boundarySelectionActive;
 	private volatile Set<TileCoordinate> boundarySelectionTiles = Collections.emptySet();
 	private volatile List<TileCoordinate> boundarySelectionVertices = Collections.emptyList();
@@ -172,6 +169,12 @@ public class HideGroundItemsPlugin extends Plugin
 	private volatile TileCoordinate hoveredBoundaryTile;
 	private volatile boolean boundaryEditingExisting;
 	private volatile boolean boundarySelectionFlattened;
+	private volatile boolean boundaryPolygonMode;
+	private volatile Point pendingBoundaryMousePosition;
+	private volatile long pendingBoundaryMouseSequence;
+	private final AtomicBoolean boundaryHoverUpdateQueued = new AtomicBoolean();
+	private volatile boolean revealHiddenItemsHotkeyPressed;
+	private volatile List<RevealItemHitbox> revealItemHitboxes = Collections.emptyList();
 
 	@Inject
 	private MouseManager mouseManager;
@@ -179,26 +182,89 @@ public class HideGroundItemsPlugin extends Plugin
 	@Inject
 	private KeyManager keyManager;
 
+	private final HotkeyListener revealHiddenItemsHotkeyListener = new HotkeyListener(
+		() -> config.revealHiddenItemsHotkey())
+	{
+		@Override
+		public void hotkeyPressed()
+		{
+			revealHiddenItemsHotkeyPressed = true;
+		}
+
+		@Override
+		public void hotkeyReleased()
+		{
+			revealHiddenItemsHotkeyPressed = false;
+			clearRevealItemHitboxes();
+		}
+	};
+
+	private final MouseAdapter revealHiddenItemsMouseListener = new MouseAdapter()
+	{
+		@Override
+		public MouseEvent mousePressed(MouseEvent event)
+		{
+			if (!revealHiddenItemsHotkeyPressed || !isCanvasEvent(event)
+				|| !isLeftButtonEvent(event))
+			{
+				return event;
+			}
+
+			RevealItemHitbox hitbox = findRevealItemHitbox(event.getPoint());
+			if (hitbox == null)
+			{
+				return event;
+			}
+
+			event.consume();
+			clientThread.invoke(() ->
+			{
+				if (hitbox.remove)
+				{
+					removeHiddenItem(hitbox.itemId);
+				}
+				else
+				{
+					addHiddenItem(hitbox.itemId);
+				}
+				panel.refreshSearchResults();
+				clearRevealItemHitboxes();
+			});
+			return event;
+		}
+	};
+
 	private final MouseAdapter boundaryMouseListener = new MouseAdapter()
 	{
 		@Override
 		public MouseEvent mousePressed(MouseEvent event)
 		{
-			if (!boundarySelectionActive)
+			if (!boundarySelectionActive || !isCanvasEvent(event))
 			{
 				return event;
 			}
 
-			updateHoveredBoundaryTile(event.getPoint());
-			if (event.getButton() == MouseEvent.BUTTON1)
+			if (isLeftButtonEvent(event))
 			{
-				handleBoundaryLeftClick(event);
 				event.consume();
+				Point point = event.getPoint();
+				clientThread.invoke(() ->
+				{
+					if (!boundarySelectionActive)
+					{
+						return;
+					}
+
+					// Resolve the press against the actual canvas coordinates on the
+					// client thread so scene state cannot be read concurrently with
+					// the game renderer.
+					updateHoveredBoundaryTile(point, true);
+					handleBoundaryLeftClick(event);
+				});
 			}
-			else if (event.getButton() == MouseEvent.BUTTON3)
+			else
 			{
-				removeHoveredBoundaryTile();
-				event.consume();
+				queueBoundaryHoverUpdate(event.getPoint());
 			}
 			return event;
 		}
@@ -206,9 +272,37 @@ public class HideGroundItemsPlugin extends Plugin
 		@Override
 		public MouseEvent mouseDragged(MouseEvent event)
 		{
-			if (boundarySelectionActive)
+			if (boundarySelectionActive && isCanvasEvent(event))
 			{
-				updateHoveredBoundaryTile(event.getPoint());
+				queueBoundaryHoverUpdate(event.getPoint());
+				if (isLeftButtonEvent(event))
+				{
+					// Keep a left-button drawing gesture from reaching RuneLite's
+					// normal world/camera handling while the editor is active.
+					event.consume();
+				}
+			}
+			return event;
+		}
+
+		@Override
+		public MouseEvent mouseReleased(MouseEvent event)
+		{
+			if (boundarySelectionActive && isCanvasEvent(event) && isLeftButtonEvent(event))
+			{
+				event.consume();
+			}
+			return event;
+		}
+
+		@Override
+		public MouseEvent mouseClicked(MouseEvent event)
+		{
+			// MouseManager dispatches the completed click separately from press
+			// and release. Consume it as well so the game cannot interpret a
+			// polygon/tile point as Walk Here or another world action.
+			if (boundarySelectionActive && isCanvasEvent(event) && isLeftButtonEvent(event))
+			{
 				event.consume();
 			}
 			return event;
@@ -217,13 +311,57 @@ public class HideGroundItemsPlugin extends Plugin
 		@Override
 		public MouseEvent mouseMoved(MouseEvent event)
 		{
-			if (boundarySelectionActive)
+			if (boundarySelectionActive && isCanvasEvent(event))
 			{
-				updateHoveredBoundaryTile(event.getPoint());
+				queueBoundaryHoverUpdate(event.getPoint());
 			}
 			return event;
 		}
 	};
+
+	private boolean isCanvasEvent(MouseEvent event)
+	{
+		return event != null && client.getCanvas() != null
+			&& event.getComponent() == client.getCanvas();
+	}
+
+	private static boolean isLeftButtonEvent(MouseEvent event)
+	{
+		return event != null && (event.getButton() == MouseEvent.BUTTON1
+			|| (event.getModifiersEx() & MouseEvent.BUTTON1_DOWN_MASK) != 0);
+	}
+
+	private void queueBoundaryHoverUpdate(Point mousePosition)
+	{
+		if (mousePosition == null)
+		{
+			return;
+		}
+
+		pendingBoundaryMousePosition = new Point(mousePosition);
+		pendingBoundaryMouseSequence++;
+		if (boundaryHoverUpdateQueued.compareAndSet(false, true))
+		{
+			clientThread.invokeLater(this::processBoundaryHoverUpdate);
+		}
+	}
+
+	private void processBoundaryHoverUpdate()
+	{
+		long processedSequence = pendingBoundaryMouseSequence;
+		Point mousePosition = pendingBoundaryMousePosition;
+		if (boundarySelectionActive && mousePosition != null)
+		{
+			updateHoveredBoundaryTile(mousePosition, false);
+		}
+
+		boundaryHoverUpdateQueued.set(false);
+		if (processedSequence != pendingBoundaryMouseSequence
+			&& boundaryHoverUpdateQueued.compareAndSet(false, true))
+		{
+			clientThread.invokeLater(this::processBoundaryHoverUpdate);
+		}
+	}
 
 	private final KeyListener boundaryKeyListener = new KeyListener()
 	{
@@ -253,10 +391,8 @@ public class HideGroundItemsPlugin extends Plugin
 		@Override
 		public void focusLost()
 		{
-			if (boundarySelectionActive)
-			{
-				cancelBoundarySelection();
-			}
+			// Moving focus to the sidepanel is required to press Finish or Cancel.
+			// Escape and the explicit panel controls handle selection termination.
 		}
 	};
 
@@ -284,7 +420,7 @@ public class HideGroundItemsPlugin extends Plugin
 				{
 					TileItem item = (TileItem) renderable;
 					trackGroundItem(item, itemLayer);
-					if (isHidden(item))
+					if (isHiddenForRender(item))
 					{
 						// The public render callback can only suppress the complete item layer.
 						// Do not allow a hidden item to leak when it shares a tile with another item.
@@ -301,7 +437,9 @@ public class HideGroundItemsPlugin extends Plugin
 	{
 		updateState();
 		mouseManager.registerMouseListener(boundaryMouseListener);
+		mouseManager.registerMouseListener(revealHiddenItemsMouseListener);
 		keyManager.registerKeyListener(boundaryKeyListener);
+		keyManager.registerKeyListener(revealHiddenItemsHotkeyListener);
 		renderCallbackManager.register(renderCallback);
 		overlayManager.add(modelOverlay);
 		trackCurrentGroundItems();
@@ -321,9 +459,13 @@ public class HideGroundItemsPlugin extends Plugin
 	{
 		cancelBoundarySelection();
 		mouseManager.unregisterMouseListener(boundaryMouseListener);
+		mouseManager.unregisterMouseListener(revealHiddenItemsMouseListener);
 		keyManager.unregisterKeyListener(boundaryKeyListener);
+		keyManager.unregisterKeyListener(revealHiddenItemsHotkeyListener);
 		renderCallbackManager.unregister(renderCallback);
 		overlayManager.remove(modelOverlay);
+		revealHiddenItemsHotkeyPressed = false;
+		clearRevealItemHitboxes();
 		trackedGroundItems.clear();
 		itemsByLayer.clear();
 		restoreGroundItemLabels(false);
@@ -334,15 +476,14 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 		hiddenItemIdsLoaded = false;
 		globalHiddenItemIds = Collections.emptySet();
-		activeProfileName = null;
+		activeProfileNames = Collections.emptySet();
 		activeProfileItemIds = Collections.emptySet();
-		activeProfileRegionIds = Collections.emptySet();
+		activeProfiles = Collections.emptyList();
+		profileDraftBoundaryPreviewTiles = Collections.emptySet();
 		savedProfilesLoaded = false;
 		savedProfiles = Collections.emptyMap();
 		savedProfileRegions = Collections.emptyMap();
 		savedProfileBoundaries = Collections.emptyMap();
-		activeProfileBoundary = ProfileBoundary.empty();
-		activeProfileRegionIds = Collections.emptySet();
 		pendingHiddenItemIds = null;
 	}
 
@@ -400,6 +541,16 @@ public class HideGroundItemsPlugin extends Plugin
 			panel.refresh();
 		}
 		else if (event.getGroup().equals(HideGroundItemsConfig.GROUP)
+			&& event.getKey().equals(ACTIVE_PROFILE_CONFIG_KEY))
+		{
+			// Profile definitions and the active-profile list are written as separate
+			// queued config updates. Reload the active list when its own update arrives;
+			// otherwise an earlier profile-definition event can leave the runtime cache
+			// temporarily (or permanently) without the profile being edited.
+			loadActiveProfile();
+			panel.refresh();
+		}
+		else if (event.getGroup().equals(HideGroundItemsConfig.GROUP)
 			|| event.getGroup().equals("grounditems"))
 		{
 			updateState();
@@ -418,13 +569,16 @@ public class HideGroundItemsPlugin extends Plugin
 		savedProfiles = Collections.emptyMap();
 		savedProfileRegions = Collections.emptyMap();
 		savedProfileBoundaries = Collections.emptyMap();
-		activeProfileName = null;
+		activeProfileNames = Collections.emptySet();
 		activeProfileItemIds = Collections.emptySet();
-		activeProfileRegionIds = Collections.emptySet();
-		activeProfileBoundary = ProfileBoundary.empty();
+		activeProfiles = Collections.emptyList();
 		profileDraftItemIds = null;
+		profileDraftIsNew = false;
+		profileEditingName = null;
+		showProfileHiddenItemsWhileEditing = true;
 		profileEditing = false;
 		profileDraftBoundary = null;
+		profileDraftBoundaryPreviewTiles = Collections.emptySet();
 		cancelBoundarySelection();
 		updateState();
 		panel.refresh();
@@ -479,9 +633,12 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 		else
 		{
+			revealHiddenItemsHotkeyPressed = false;
+			clearRevealItemHitboxes();
 			cancelBoundarySelection();
 			trackedGroundItems.clear();
 			itemsByLayer.clear();
+			panel.refresh();
 		}
 	}
 
@@ -575,6 +732,11 @@ public class HideGroundItemsPlugin extends Plugin
 
 	private boolean isHiddenAt(int itemId, WorldPoint location)
 	{
+		if (revealHiddenItemsHotkeyPressed)
+		{
+			return false;
+		}
+
 		return hideAll
 			|| (hideListedItems && globalHiddenItemIds.contains(itemId))
 			|| (hideGroundItemsPluginItems && groundItemsPluginHiddenItemIds.contains(itemId))
@@ -582,6 +744,11 @@ public class HideGroundItemsPlugin extends Plugin
 	}
 
 	boolean isHidden(TileItem item)
+	{
+		return item != null && !revealHiddenItemsHotkeyPressed && isHiddenIgnoringReveal(item);
+	}
+
+	boolean isHiddenIgnoringReveal(TileItem item)
 	{
 		if (item == null)
 		{
@@ -622,6 +789,49 @@ public class HideGroundItemsPlugin extends Plugin
 		return hideGroundItemsPluginItems;
 	}
 
+	boolean isRevealHiddenItemsHotkeyPressed()
+	{
+		return revealHiddenItemsHotkeyPressed;
+	}
+
+	String getGroundItemDisplayName(TileItem item)
+	{
+		rememberItemName(item.getId());
+		String name = getItemName(item.getId());
+		if (item.getQuantity() > 1)
+		{
+			name += " (" + item.getQuantity() + ")";
+		}
+		return name;
+	}
+
+	boolean isGlobalHiddenItem(int itemId)
+	{
+		return hideListedItems && globalHiddenItemIds.contains(itemId);
+	}
+
+	void setRevealItemHitboxes(List<RevealItemHitbox> hitboxes)
+	{
+		revealItemHitboxes = Collections.unmodifiableList(new ArrayList<>(hitboxes));
+	}
+
+	void clearRevealItemHitboxes()
+	{
+		revealItemHitboxes = Collections.emptyList();
+	}
+
+	private RevealItemHitbox findRevealItemHitbox(Point point)
+	{
+		for (RevealItemHitbox hitbox : revealItemHitboxes)
+		{
+			if (hitbox.bounds.contains(point))
+			{
+				return hitbox;
+			}
+		}
+		return null;
+	}
+
 	Client getClient()
 	{
 		return client;
@@ -647,7 +857,7 @@ public class HideGroundItemsPlugin extends Plugin
 
 		for (TileItem item : items)
 		{
-			if (isHidden(item))
+			if (isHiddenIgnoringReveal(item))
 			{
 				return true;
 			}
@@ -730,17 +940,38 @@ public class HideGroundItemsPlugin extends Plugin
 
 	private boolean isActiveProfileItemHidden(int itemId, WorldPoint location)
 	{
-		if (!hideListedItems || activeProfileName == null || !activeProfileItemIds.contains(itemId))
+		if (!hideListedItems || !activeProfileItemIds.contains(itemId))
 		{
 			return false;
 		}
 
-		ProfileBoundary boundary = activeProfileBoundary;
-		if (activeProfileRegionIds.isEmpty() && boundary.isEmpty())
+		for (ActiveProfileData profile : activeProfiles)
 		{
-			return true;
+			boolean isCurrentProfileBeingShown = profileEditing
+				&& showProfileHiddenItemsWhileEditing
+				&& profileEditingName != null
+				&& profile.name.equals(profileEditingName);
+			if (isCurrentProfileBeingShown)
+			{
+				continue;
+			}
+
+			if (!profile.itemIds.contains(itemId))
+			{
+				continue;
+			}
+
+			if (profile.regionIds.isEmpty() && profile.boundary.isEmpty())
+			{
+				return true;
+			}
+			if (location != null && (profile.regionIds.contains(location.getRegionID())
+				|| profile.boundary.matches(location)))
+			{
+				return true;
+			}
 		}
-		return location != null && (activeProfileRegionIds.contains(location.getRegionID()) || boundary.matches(location));
+		return false;
 	}
 
 	boolean isBoundarySelectionActive()
@@ -748,12 +979,12 @@ public class HideGroundItemsPlugin extends Plugin
 		return boundarySelectionActive;
 	}
 
-	boolean isEditingExistingBoundary()
+	boolean isBoundaryPolygonMode()
 	{
-		return boundaryEditingExisting;
+		return boundaryPolygonMode;
 	}
 
-	boolean beginBoundarySelection()
+	boolean beginBoundarySelection(boolean polygonMode)
 	{
 		if (!profileEditing || client.getGameState() != GameState.LOGGED_IN)
 		{
@@ -767,13 +998,17 @@ public class HideGroundItemsPlugin extends Plugin
 		boundarySelectionAnchor = null;
 		boundaryEditingExisting = !draft.isEmpty();
 		boundarySelectionFlattened = false;
+		boundaryPolygonMode = polygonMode;
 		boundarySelectionActive = true;
 		rebuildBoundarySelectionPreview();
-		net.runelite.api.Point mousePosition = client.getMouseCanvasPosition();
-		if (mousePosition != null)
+		clientThread.invoke(() ->
 		{
-			updateHoveredBoundaryTile(new Point(mousePosition.getX(), mousePosition.getY()));
-		}
+			net.runelite.api.Point mousePosition = client.getMouseCanvasPosition();
+			if (mousePosition != null)
+			{
+				updateHoveredBoundaryTile(new Point(mousePosition.getX(), mousePosition.getY()), false);
+			}
+		});
 		panel.refresh();
 		return true;
 	}
@@ -790,8 +1025,28 @@ public class HideGroundItemsPlugin extends Plugin
 		{
 			polygons.add(Collections.unmodifiableList(new ArrayList<>(boundarySelectionVertices)));
 		}
-		profileDraftBoundary = new ProfileBoundary(boundarySelectionTiles, polygons);
+
+		// A polygon is only an editing aid. Once selection is finished, persist the
+		// concrete tiles so the saved profile does not retain vertex geometry or
+		// need to rasterize polygons during item visibility checks.
+		Set<TileCoordinate> tiles = new java.util.LinkedHashSet<>(boundarySelectionTiles);
+		boolean flattened = true;
+		for (List<TileCoordinate> polygon : polygons)
+		{
+			Set<TileCoordinate> filled = rasterizePolygon(polygon);
+			if (filled.isEmpty())
+			{
+				flattened = false;
+				break;
+			}
+			tiles.addAll(filled);
+		}
+		profileDraftBoundary = flattened
+			? new ProfileBoundary(tiles, Collections.emptyList())
+			: new ProfileBoundary(boundarySelectionTiles, polygons);
+		rebuildProfileDraftBoundaryPreview();
 		clearBoundarySelectionState();
+		panel.scheduleProfileAutoSave();
 		panel.refresh();
 	}
 
@@ -814,18 +1069,30 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 
 		profileDraftBoundary = ProfileBoundary.empty();
+		profileDraftBoundaryPreviewTiles = Collections.emptySet();
 		boundarySelectionTiles = Collections.emptySet();
 		boundarySelectionVertices = Collections.emptyList();
 		boundarySelectionPolygons = Collections.emptyList();
 		boundarySelectionPreviewTiles = Collections.emptySet();
 		boundaryEditingExisting = false;
 		boundarySelectionFlattened = false;
+		panel.scheduleProfileAutoSave();
 		panel.refresh();
 	}
 
 	Set<TileCoordinate> getBoundarySelectionPreviewTiles()
 	{
 		return boundarySelectionPreviewTiles;
+	}
+
+	Set<TileCoordinate> getProfileDraftBoundaryPreviewTiles()
+	{
+		return profileDraftBoundaryPreviewTiles;
+	}
+
+	ProfileBoundary getProfileDraftBoundary()
+	{
+		return profileDraftBoundary == null ? ProfileBoundary.empty() : profileDraftBoundary;
 	}
 
 	List<TileCoordinate> getBoundarySelectionVertices()
@@ -863,6 +1130,24 @@ public class HideGroundItemsPlugin extends Plugin
 		hoveredBoundaryTile = null;
 		boundaryEditingExisting = false;
 		boundarySelectionFlattened = false;
+		boundaryPolygonMode = false;
+	}
+
+	private void rebuildProfileDraftBoundaryPreview()
+	{
+		ProfileBoundary boundary = profileDraftBoundary;
+		if (boundary == null || boundary.isEmpty())
+		{
+			profileDraftBoundaryPreviewTiles = Collections.emptySet();
+			return;
+		}
+
+		Set<TileCoordinate> previewTiles = new java.util.LinkedHashSet<>(boundary.tiles);
+		for (List<TileCoordinate> polygon : boundary.polygons)
+		{
+			previewTiles.addAll(rasterizePolygon(polygon));
+		}
+		profileDraftBoundaryPreviewTiles = Collections.unmodifiableSet(previewTiles);
 	}
 
 	private boolean flattenBoundarySelection()
@@ -901,7 +1186,23 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 
 		boolean tileIsHighlighted = boundarySelectionPreviewTiles.contains(tile);
-		if (boundaryEditingExisting && tileIsHighlighted && !event.isShiftDown()
+		if (!boundaryPolygonMode && !event.isShiftDown() && !event.isControlDown())
+		{
+			if (boundaryEditingExisting && tileIsHighlighted && !flattenBoundarySelection())
+			{
+				return;
+			}
+
+			Set<TileCoordinate> tiles = new java.util.LinkedHashSet<>(boundarySelectionTiles);
+			if (!tiles.add(tile))
+			{
+				tiles.remove(tile);
+			}
+			boundarySelectionTiles = Collections.unmodifiableSet(tiles);
+			rebuildBoundarySelectionPreview();
+			return;
+		}
+		if (boundaryEditingExisting && tileIsHighlighted && boundarySelectionVertices.isEmpty() && !event.isShiftDown()
 			&& !flattenBoundarySelection())
 		{
 			return;
@@ -909,7 +1210,7 @@ public class HideGroundItemsPlugin extends Plugin
 
 		if (!event.isShiftDown() && !event.isControlDown())
 		{
-			if (boundaryEditingExisting)
+			if (boundaryEditingExisting && tileIsHighlighted && boundarySelectionVertices.isEmpty())
 			{
 				Set<TileCoordinate> tiles = new java.util.LinkedHashSet<>(boundarySelectionTiles);
 				if (!tiles.add(tile))
@@ -966,33 +1267,6 @@ public class HideGroundItemsPlugin extends Plugin
 			}
 		}
 		boundarySelectionTiles = Collections.unmodifiableSet(tiles);
-		rebuildBoundarySelectionPreview();
-	}
-
-	private void removeHoveredBoundaryTile()
-	{
-		TileCoordinate tile = hoveredBoundaryTile;
-		if (tile == null)
-		{
-			return;
-		}
-
-		if (boundaryEditingExisting && boundarySelectionPreviewTiles.contains(tile)
-			&& !flattenBoundarySelection())
-		{
-			return;
-		}
-
-		Set<TileCoordinate> tiles = new java.util.LinkedHashSet<>(boundarySelectionTiles);
-		tiles.remove(tile);
-		boundarySelectionTiles = Collections.unmodifiableSet(tiles);
-		List<TileCoordinate> vertices = new ArrayList<>(boundarySelectionVertices);
-
-		if (vertices.remove(tile))
-		{
-			boundarySelectionVertices = Collections.unmodifiableList(vertices);
-		}
-		boundarySelectionAnchor = null;
 		rebuildBoundarySelectionPreview();
 	}
 
@@ -1071,13 +1345,61 @@ public class HideGroundItemsPlugin extends Plugin
 		{
 			for (int y = minY; y <= maxY; y++)
 			{
-				if (pointInPolygon(vertices, x + 0.5d, y + 0.5d))
+				if (polygonIntersectsTile(vertices, x, y))
 				{
 					filled.add(new TileCoordinate(x, y, plane));
 				}
 			}
 		}
 		return filled;
+	}
+
+	private static boolean polygonIntersectsTile(List<TileCoordinate> vertices, int tileX, int tileY)
+	{
+		// A center-only test leaves holes along diagonal edges and excludes narrow
+		// sections of a polygon. Include any tile whose square touches the polygon.
+		if (pointInPolygon(vertices, tileX + 0.5d, tileY + 0.5d))
+		{
+			return true;
+		}
+
+		double left = tileX;
+		double right = tileX + 1d;
+		double bottom = tileY;
+		double top = tileY + 1d;
+		for (TileCoordinate vertex : vertices)
+		{
+			double vertexX = vertex.x + 0.5d;
+			double vertexY = vertex.y + 0.5d;
+			if (vertexX >= left && vertexX <= right && vertexY >= bottom && vertexY <= top)
+			{
+				return true;
+			}
+		}
+
+		if (pointInPolygon(vertices, left, bottom) || pointInPolygon(vertices, left, top)
+			|| pointInPolygon(vertices, right, bottom) || pointInPolygon(vertices, right, top))
+		{
+			return true;
+		}
+
+		for (int index = 0; index < vertices.size(); index++)
+		{
+			TileCoordinate first = vertices.get(index);
+			TileCoordinate second = vertices.get((index + 1) % vertices.size());
+			double firstX = first.x + 0.5d;
+			double firstY = first.y + 0.5d;
+			double secondX = second.x + 0.5d;
+			double secondY = second.y + 0.5d;
+			if (Line2D.linesIntersect(firstX, firstY, secondX, secondY, left, bottom, right, bottom)
+				|| Line2D.linesIntersect(firstX, firstY, secondX, secondY, right, bottom, right, top)
+				|| Line2D.linesIntersect(firstX, firstY, secondX, secondY, right, top, left, top)
+				|| Line2D.linesIntersect(firstX, firstY, secondX, secondY, left, top, left, bottom))
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean pointInPolygon(List<TileCoordinate> vertices, double x, double y)
@@ -1087,9 +1409,13 @@ public class HideGroundItemsPlugin extends Plugin
 		{
 			TileCoordinate current = vertices.get(i);
 			TileCoordinate previous = vertices.get(j);
-			if ((current.y > y) != (previous.y > y)
-				&& x < (double) (previous.x - current.x) * (y - current.y)
-				/ (double) (previous.y - current.y) + current.x)
+			double currentX = current.x + 0.5d;
+			double currentY = current.y + 0.5d;
+			double previousX = previous.x + 0.5d;
+			double previousY = previous.y + 0.5d;
+			if ((currentY > y) != (previousY > y)
+				&& x < (previousX - currentX) * (y - currentY)
+				/ (previousY - currentY) + currentX)
 			{
 				inside = !inside;
 			}
@@ -1097,64 +1423,157 @@ public class HideGroundItemsPlugin extends Plugin
 		return inside;
 	}
 
-	private void updateHoveredBoundaryTile(Point mousePosition)
+	private void updateHoveredBoundaryTile(Point mousePosition, boolean exhaustive)
 	{
 		if (!boundarySelectionActive || mousePosition == null)
 		{
 			return;
 		}
 
-		Tile tile = findTileAt(mousePosition);
+		Tile tile = findTileAt(mousePosition, exhaustive);
 		hoveredBoundaryTile = tile == null ? null : toTileCoordinate(tile);
 	}
 
-	private Tile findTileAt(Point mousePosition)
+	private Tile findTileAt(Point mousePosition, boolean exhaustive)
 	{
-		if (client.getTopLevelWorldView() == null || client.getTopLevelWorldView().getScene() == null)
+		net.runelite.api.WorldView worldView = client.getTopLevelWorldView();
+		if (worldView == null || worldView.getScene() == null || mousePosition == null)
 		{
 			return null;
 		}
 
-		Tile selected = client.getTopLevelWorldView().getSelectedSceneTile();
-		if (selected != null && tileContains(selected, mousePosition))
+		Tile selectedTile = worldView.getSelectedSceneTile();
+		Tile tile = chooseContainingTile(selectedTile, mousePosition.x, mousePosition.y);
+		if (tile != null)
 		{
-			return selected;
+			return tile;
 		}
 
-		Tile[][][] tiles = client.getTopLevelWorldView().getScene().getTiles();
-		for (Tile[][] plane : tiles)
+		// Mouse movement remains bounded and inexpensive. A press gets the
+		// exhaustive fallback below so it remains accurate even if RuneLite's
+		// selected tile has not caught up with the latest mouse event.
+		tile = findNearbySceneTileAtMouse(worldView, selectedTile, mousePosition.x, mousePosition.y);
+		if (tile != null || !exhaustive)
 		{
-			if (plane == null)
+			return tile;
+		}
+
+		return findAnySceneTileAtMouse(worldView, mousePosition.x, mousePosition.y);
+	}
+
+	private Tile findNearbySceneTileAtMouse(net.runelite.api.WorldView worldView, Tile anchor,
+		int mouseX, int mouseY)
+	{
+		if (anchor == null || anchor.getLocalLocation() == null)
+		{
+			return null;
+		}
+
+		Scene scene = worldView.getScene();
+		Tile[][][] tiles = scene.getTiles();
+		int plane = worldView.getPlane();
+		LocalPoint localLocation = anchor.getLocalLocation();
+		if (tiles == null || plane < 0 || plane >= tiles.length || tiles[plane] == null)
+		{
+			return null;
+		}
+
+		Tile[][] planeTiles = tiles[plane];
+		int anchorX = localLocation.getSceneX();
+		int anchorY = localLocation.getSceneY();
+		Tile bestTile = null;
+		double bestDistanceSquared = Double.MAX_VALUE;
+		for (int sceneX = Math.max(0, anchorX - 8); sceneX <= Math.min(planeTiles.length - 1, anchorX + 8); sceneX++)
+		{
+			Tile[] column = planeTiles[sceneX];
+			if (column == null)
 			{
 				continue;
 			}
-			for (Tile[] column : plane)
+
+			for (int sceneY = Math.max(0, anchorY - 8); sceneY <= Math.min(column.length - 1, anchorY + 8); sceneY++)
 			{
-				if (column == null)
+				Tile candidate = column[sceneY];
+				if (candidate == null || candidate.getRenderLevel() != plane)
 				{
 					continue;
 				}
-				for (Tile tile : column)
+
+				Tile containing = chooseContainingTile(candidate, mouseX, mouseY);
+				if (containing != null)
 				{
-					if (tile != null && tileContains(tile, mousePosition))
+					double distance = distanceSquaredToTileCenter(containing, mouseX, mouseY);
+					if (distance < bestDistanceSquared)
 					{
-						return tile;
+						bestTile = containing;
+						bestDistanceSquared = distance;
 					}
 				}
 			}
 		}
-		return null;
+		return bestTile;
 	}
 
-	private boolean tileContains(Tile tile, Point mousePosition)
+	private Tile findAnySceneTileAtMouse(net.runelite.api.WorldView worldView, int mouseX, int mouseY)
 	{
-		LocalPoint localLocation = tile.getLocalLocation();
-		if (localLocation == null)
+		Tile[][][] tiles = worldView.getScene().getTiles();
+		int plane = worldView.getPlane();
+		if (tiles == null || plane < 0 || plane >= tiles.length || tiles[plane] == null)
 		{
-			return false;
+			return null;
 		}
-		Polygon tilePolygon = Perspective.getCanvasTilePoly(client, localLocation);
-		return tilePolygon != null && tilePolygon.contains(mousePosition);
+
+		Tile bestTile = null;
+		double bestDistanceSquared = Double.MAX_VALUE;
+		for (Tile[] column : tiles[plane])
+		{
+			if (column == null)
+			{
+				continue;
+			}
+			for (Tile candidate : column)
+			{
+				if (candidate == null || candidate.getRenderLevel() != plane)
+				{
+					continue;
+				}
+				Tile containing = chooseContainingTile(candidate, mouseX, mouseY);
+				if (containing != null)
+				{
+					double distance = distanceSquaredToTileCenter(containing, mouseX, mouseY);
+					if (distance < bestDistanceSquared)
+					{
+						bestTile = containing;
+						bestDistanceSquared = distance;
+					}
+				}
+			}
+		}
+		return bestTile;
+	}
+
+	private Tile chooseContainingTile(Tile candidate, int mouseX, int mouseY)
+	{
+		if (candidate == null || candidate.getLocalLocation() == null)
+		{
+			return null;
+		}
+
+		Polygon tilePolygon = Perspective.getCanvasTilePoly(client, candidate.getLocalLocation());
+		return tilePolygon != null && tilePolygon.contains(mouseX, mouseY) ? candidate : null;
+	}
+
+	private double distanceSquaredToTileCenter(Tile tile, int mouseX, int mouseY)
+	{
+		Polygon tilePolygon = Perspective.getCanvasTilePoly(client, tile.getLocalLocation());
+		if (tilePolygon == null)
+		{
+			return Double.MAX_VALUE;
+		}
+
+		double dx = tilePolygon.getBounds().getCenterX() - mouseX;
+		double dy = tilePolygon.getBounds().getCenterY() - mouseY;
+		return dx * dx + dy * dy;
 	}
 
 	private TileCoordinate toTileCoordinate(Tile tile)
@@ -1195,6 +1614,7 @@ public class HideGroundItemsPlugin extends Plugin
 		Set<Integer> ids = new HashSet<>(globalHiddenItemIds);
 		if (ids.addAll(itemIds))
 		{
+			setHideListedItems(true);
 			setHiddenItemIds(ids);
 		}
 	}
@@ -1205,16 +1625,49 @@ public class HideGroundItemsPlugin extends Plugin
 		if (ids != null)
 		{
 			profileDraftItemIds = new HashSet<>(ids);
+			profileDraftIsNew = false;
+			profileEditingName = profileName;
+			showProfileHiddenItemsWhileEditing = true;
 			profileDraftBoundary = copyBoundary(savedProfileBoundaries.get(profileName));
+			rebuildProfileDraftBoundaryPreview();
 			profileEditing = true;
+			resolveItemNames(profileDraftItemIds);
 		}
+	}
+
+	boolean beginNewProfileEdit(String profileName)
+	{
+		String name = normalizeProfileName(profileName);
+		if (name == null || savedProfiles.containsKey(name))
+		{
+			return false;
+		}
+
+		profileDraftItemIds = new HashSet<>();
+		profileDraftIsNew = true;
+		profileEditingName = null;
+		showProfileHiddenItemsWhileEditing = true;
+		profileDraftBoundary = ProfileBoundary.empty();
+		rebuildProfileDraftBoundaryPreview();
+		profileEditing = true;
+		return true;
+	}
+
+	boolean profileNameExists(String profileName)
+	{
+		String name = normalizeProfileName(profileName);
+		return name != null && savedProfiles.containsKey(name);
 	}
 
 	void cancelProfileEdit()
 	{
 		cancelBoundarySelection();
 		profileDraftItemIds = null;
+		profileDraftIsNew = false;
+		profileEditingName = null;
+		showProfileHiddenItemsWhileEditing = true;
 		profileDraftBoundary = null;
+		profileDraftBoundaryPreviewTiles = Collections.emptySet();
 		profileEditing = false;
 	}
 
@@ -1225,10 +1678,28 @@ public class HideGroundItemsPlugin extends Plugin
 			finishBoundarySelection();
 		}
 
+		String savedName = saveProfileEditInternal(oldProfileName, newProfileName, regionIds);
+		if (savedName != null)
+		{
+			endProfileEdit();
+		}
+		return savedName;
+	}
+
+	String autoSaveProfileEdit(String oldProfileName, String newProfileName, Collection<Integer> regionIds)
+	{
+		return saveProfileEditInternal(oldProfileName, newProfileName, regionIds);
+	}
+
+	private String saveProfileEditInternal(String oldProfileName, String newProfileName,
+		Collection<Integer> regionIds)
+	{
 		String oldName = normalizeProfileName(oldProfileName);
 		String name = normalizeProfileName(newProfileName);
-		if (oldName == null || name == null || !savedProfiles.containsKey(oldName)
-			|| (!oldName.equals(name) && savedProfiles.containsKey(name)))
+		if (name == null || (!profileDraftIsNew
+			&& (oldName == null || !savedProfiles.containsKey(oldName)))
+			|| (profileDraftIsNew && oldName != null)
+			|| ((profileDraftIsNew || !name.equals(oldName)) && savedProfiles.containsKey(name)))
 		{
 			return null;
 		}
@@ -1239,38 +1710,75 @@ public class HideGroundItemsPlugin extends Plugin
 			return null;
 		}
 
-		boolean wasActive = oldName.equals(activeProfileName);
+		boolean wasActive = oldName != null && activeProfileNames.contains(oldName);
+		boolean activateNewProfile = profileDraftIsNew;
 		Map<String, Set<Integer>> profiles = new LinkedHashMap<>(savedProfiles);
 		Map<String, Set<Integer>> regions = new LinkedHashMap<>(savedProfileRegions);
 		Map<String, ProfileBoundary> boundaries = new LinkedHashMap<>(savedProfileBoundaries);
-		if (!oldName.equals(name))
+		if (oldName != null && !oldName.equals(name))
 		{
 			profiles.remove(oldName);
 			regions.remove(oldName);
 			boundaries.remove(oldName);
 			if (wasActive)
 			{
-				activeProfileName = name;
+				Set<String> renamedActiveProfiles = new LinkedHashSet<>(activeProfileNames);
+				renamedActiveProfiles.remove(oldName);
+				renamedActiveProfiles.add(name);
+				activeProfileNames = Collections.unmodifiableSet(renamedActiveProfiles);
 			}
 		}
 		profiles.put(name, new HashSet<>(draft));
 		regions.put(name, normalizeRegionIds(regionIds));
 		boundaries.put(name, copyBoundary(profileDraftBoundary));
-		setSavedProfiles(profiles, regions, boundaries);
-		if (wasActive)
+		if (activateNewProfile)
 		{
-			persistActiveProfile(name);
+			Set<String> updatedActiveProfiles = new LinkedHashSet<>(activeProfileNames);
+			updatedActiveProfiles.add(name);
+			activeProfileNames = Collections.unmodifiableSet(updatedActiveProfiles);
+		}
+		setSavedProfiles(profiles, regions, boundaries);
+		if (wasActive || activateNewProfile)
+		{
+			persistActiveProfiles(activeProfileNames);
 		}
 
-		profileDraftItemIds = null;
-		profileDraftBoundary = null;
-		profileEditing = false;
+		profileDraftIsNew = false;
+		profileEditingName = name;
 		return name;
+	}
+
+	void endProfileEdit()
+	{
+		cancelBoundarySelection();
+		profileDraftItemIds = null;
+		profileDraftIsNew = false;
+		profileEditingName = null;
+		showProfileHiddenItemsWhileEditing = true;
+		profileDraftBoundary = null;
+		profileDraftBoundaryPreviewTiles = Collections.emptySet();
+		profileEditing = false;
 	}
 
 	boolean isProfileEditing()
 	{
 		return profileEditing;
+	}
+
+	boolean isShowProfileHiddenItemsWhileEditing()
+	{
+		return showProfileHiddenItemsWhileEditing;
+	}
+
+	void setShowProfileHiddenItemsWhileEditing(boolean value)
+	{
+		if (!profileEditing)
+		{
+			return;
+		}
+
+		showProfileHiddenItemsWhileEditing = value;
+		panel.refresh();
 	}
 
 	Set<Integer> getProfileDraftItemIds()
@@ -1285,16 +1793,29 @@ public class HideGroundItemsPlugin extends Plugin
 		return draft == null ? globalHiddenItemIds.contains(itemId) : draft.contains(itemId);
 	}
 
-	void addSearchItems(Collection<Integer> itemIds)
+	Set<Integer> addSearchItems(Collection<Integer> itemIds)
 	{
 		Set<Integer> draft = profileDraftItemIds;
 		if (draft == null)
 		{
 			addHiddenItems(itemIds);
-			return;
+			return Collections.emptySet();
 		}
-		draft.addAll(itemIds);
+
+		Set<Integer> globallyHidden = new HashSet<>(itemIds);
+		globallyHidden.retainAll(globalHiddenItemIds);
+		Set<Integer> profileItems = new HashSet<>(itemIds);
+		profileItems.removeAll(globallyHidden);
+		if (profileItems.isEmpty())
+		{
+			return Collections.unmodifiableSet(globallyHidden);
+		}
+
+		setHideListedItems(true);
+		draft.addAll(profileItems);
+		panel.scheduleProfileAutoSave();
 		panel.refresh();
+		return Collections.unmodifiableSet(globallyHidden);
 	}
 
 	void removeSearchItems(Collection<Integer> itemIds)
@@ -1306,6 +1827,7 @@ public class HideGroundItemsPlugin extends Plugin
 			return;
 		}
 		draft.removeAll(itemIds);
+		panel.scheduleProfileAutoSave();
 		panel.refresh();
 	}
 
@@ -1505,6 +2027,22 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 	}
 
+	static final class ActiveProfileData
+	{
+		final String name;
+		final Set<Integer> itemIds;
+		final Set<Integer> regionIds;
+		final ProfileBoundary boundary;
+
+		ActiveProfileData(String name, Set<Integer> itemIds, Set<Integer> regionIds, ProfileBoundary boundary)
+		{
+			this.name = name;
+			this.itemIds = itemIds;
+			this.regionIds = regionIds;
+			this.boundary = boundary;
+		}
+	}
+
 	static final class ProfileBoundary
 	{
 		Set<TileCoordinate> tiles = Collections.emptySet();
@@ -1604,6 +2142,31 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 	}
 
+	void replaceProfileDraftWithGlobalHiddenItems()
+	{
+		if (profileDraftItemIds == null)
+		{
+			return;
+		}
+
+		profileDraftItemIds.clear();
+		profileDraftItemIds.addAll(globalHiddenItemIds);
+		if (!globalHiddenItemIds.isEmpty())
+		{
+			setHideListedItems(true);
+		}
+		panel.scheduleProfileAutoSave();
+		panel.refresh();
+	}
+
+	void clearGlobalHiddenItems()
+	{
+		if (!globalHiddenItemIds.isEmpty())
+		{
+			setHiddenItemIds(Collections.emptySet());
+		}
+	}
+
 	boolean isHiddenItem(int itemId)
 	{
 		return hiddenItemIds.contains(itemId);
@@ -1622,6 +2185,11 @@ public class HideGroundItemsPlugin extends Plugin
 	void setHideAll(boolean value)
 	{
 		hideAll = value;
+		if (value && hideListedItems)
+		{
+			hideListedItems = false;
+			setConfiguration("hideListedItems", false);
+		}
 		panel.refresh();
 		setConfiguration("hideAll", value);
 	}
@@ -1629,6 +2197,11 @@ public class HideGroundItemsPlugin extends Plugin
 	void setHideListedItems(boolean value)
 	{
 		hideListedItems = value;
+		if (value && hideAll)
+		{
+			hideAll = false;
+			setConfiguration("hideAll", false);
+		}
 		panel.refresh();
 		setConfiguration("hideListedItems", value);
 	}
@@ -1678,31 +2251,9 @@ public class HideGroundItemsPlugin extends Plugin
 		return configManager.getRSProfileKey() != null;
 	}
 
-	boolean isDeveloperMode()
+	boolean isGameLoggedIn()
 	{
-		return developerMode;
-	}
-
-	ProfileImportResult installAraxyteDemoProfile()
-	{
-		if (!developerMode)
-		{
-			return ProfileImportResult.error("Developer mode is required for demo profiles.");
-		}
-		if (!isRuneScapeProfileAvailable())
-		{
-			return ProfileImportResult.error("Log in to install demo profiles.");
-		}
-		return importProfileJson(ARAXYTE_DEMO_JSON);
-	}
-
-	ProfileImportResult overwriteAraxyteDemoProfile()
-	{
-		if (!isRuneScapeProfileAvailable())
-		{
-			return ProfileImportResult.error("Log in to install demo profiles.");
-		}
-		return importProfileJson(ARAXYTE_DEMO_JSON, true);
+		return client.getGameState() == GameState.LOGGED_IN;
 	}
 
 	List<Integer> getSavedProfileRegions(String profileName)
@@ -1761,41 +2312,9 @@ public class HideGroundItemsPlugin extends Plugin
 		return gson.toJson(root);
 	}
 
-	String getActiveProfileName()
+	boolean isProfileActive(String profileName)
 	{
-		return activeProfileName;
-	}
-
-	void saveProfile(String profileName, Collection<Integer> regionIds)
-	{
-		String name = normalizeProfileName(profileName);
-		if (name == null)
-		{
-			return;
-		}
-
-		// New profiles are intentionally blank. The active profile is an effective rendering
-		// view and must never be copied into a newly-created profile.
-		saveProfileData(name, Collections.emptySet(), regionIds, ProfileBoundary.empty());
-	}
-
-	void saveProfile(String profileName, Collection<Integer> itemIds, Collection<Integer> regionIds)
-	{
-		String name = normalizeProfileName(profileName);
-		if (name != null)
-		{
-			saveProfileData(name, itemIds, regionIds, ProfileBoundary.empty());
-		}
-	}
-
-	private void saveProfile(String profileName, Collection<Integer> itemIds, Collection<Integer> regionIds,
-		ProfileBoundary boundary)
-	{
-		String name = normalizeProfileName(profileName);
-		if (name != null)
-		{
-			saveProfileData(name, itemIds, regionIds, boundary);
-		}
+		return activeProfileNames.contains(profileName);
 	}
 
 	private void saveProfileData(String name, Collection<Integer> itemIds, Collection<Integer> regionIds,
@@ -1807,7 +2326,15 @@ public class HideGroundItemsPlugin extends Plugin
 		regions.put(name, normalizeRegionIds(regionIds));
 		Map<String, ProfileBoundary> boundaries = new LinkedHashMap<>(savedProfileBoundaries);
 		boundaries.put(name, copyBoundary(boundary));
+		if (!itemIds.isEmpty())
+		{
+			setHideListedItems(true);
+		}
+		Set<String> updatedActiveProfiles = new LinkedHashSet<>(activeProfileNames);
+		updatedActiveProfiles.add(name);
+		activeProfileNames = Collections.unmodifiableSet(updatedActiveProfiles);
 		setSavedProfiles(profiles, regions, boundaries);
+		persistActiveProfiles(activeProfileNames);
 	}
 
 	ProfileImportResult importProfileJson(String json)
@@ -2007,29 +2534,25 @@ public class HideGroundItemsPlugin extends Plugin
 		}
 	}
 
-	void loadProfile(String profileName)
+	void setProfileActive(String profileName, boolean active)
 	{
-		Set<Integer> ids = savedProfiles.get(profileName);
-		if (ids != null)
+		if (!savedProfiles.containsKey(profileName))
 		{
-			activeProfileName = profileName;
-			activeProfileItemIds = Collections.unmodifiableSet(new HashSet<>(ids));
-			activeProfileBoundary = copyBoundary(savedProfileBoundaries.get(profileName));
-			activeProfileRegionIds = savedProfileRegions.containsKey(profileName)
-				? Collections.unmodifiableSet(new HashSet<>(savedProfileRegions.get(profileName)))
-				: Collections.emptySet();
-			persistActiveProfile(profileName);
-			rebuildEffectiveHiddenItems();
+			return;
 		}
-	}
 
-	void unloadProfile()
-	{
-		activeProfileName = null;
-		activeProfileItemIds = Collections.emptySet();
-		activeProfileBoundary = ProfileBoundary.empty();
-		activeProfileRegionIds = Collections.emptySet();
-		persistActiveProfile(null);
+		Set<String> updatedNames = new LinkedHashSet<>(activeProfileNames);
+		if (active)
+		{
+			updatedNames.add(profileName);
+		}
+		else
+		{
+			updatedNames.remove(profileName);
+		}
+		activeProfileNames = Collections.unmodifiableSet(updatedNames);
+		persistActiveProfiles(activeProfileNames);
+		rebuildActiveProfileCache();
 		rebuildEffectiveHiddenItems();
 	}
 
@@ -2044,9 +2567,13 @@ public class HideGroundItemsPlugin extends Plugin
 		Map<String, Set<Integer>> regions = new LinkedHashMap<>(savedProfileRegions);
 		profiles.remove(profileName);
 		regions.remove(profileName);
-		if (profileName.equals(activeProfileName))
+		if (activeProfileNames.contains(profileName))
 		{
-			unloadProfile();
+			Set<String> updatedNames = new LinkedHashSet<>(activeProfileNames);
+			updatedNames.remove(profileName);
+			activeProfileNames = Collections.unmodifiableSet(updatedNames);
+			persistActiveProfiles(activeProfileNames);
+			rebuildActiveProfileCache();
 		}
 		Map<String, ProfileBoundary> boundaries = new LinkedHashMap<>(savedProfileBoundaries);
 		boundaries.remove(profileName);
@@ -2183,13 +2710,20 @@ public class HideGroundItemsPlugin extends Plugin
 
 	void resolveItemNames()
 	{
+		resolveItemNames(hiddenItemIds);
+	}
+
+	void resolveItemNames(Collection<Integer> ids)
+	{
+		Set<Integer> idsToResolve = new HashSet<>(ids);
 		clientThread.invoke(() ->
 		{
-			for (int itemId : hiddenItemIds)
+			for (int itemId : idsToResolve)
 			{
 				rememberItemName(itemId);
 			}
 			panel.refresh();
+			panel.refreshPopularSearchResults();
 		});
 	}
 
@@ -2201,6 +2735,10 @@ public class HideGroundItemsPlugin extends Plugin
 	private void setHiddenItemIds(Set<Integer> ids)
 	{
 		globalHiddenItemIds = Collections.unmodifiableSet(new HashSet<>(ids));
+		// This pending value represents only the persisted global list. The effective
+		// runtime set also contains active profile IDs and must never be loaded back
+		// into the global list during a state refresh.
+		pendingHiddenItemIds = globalHiddenItemIds;
 		persistGlobalHiddenItemIds(globalHiddenItemIds);
 		rebuildEffectiveHiddenItems();
 	}
@@ -2210,10 +2748,36 @@ public class HideGroundItemsPlugin extends Plugin
 		Set<Integer> effectiveIds = new HashSet<>(globalHiddenItemIds);
 		effectiveIds.addAll(activeProfileItemIds);
 		Set<Integer> updatedIds = Collections.unmodifiableSet(effectiveIds);
-		pendingHiddenItemIds = updatedIds;
 		hiddenItemIds = updatedIds;
 		resolveItemNames();
 		panel.refresh();
+	}
+
+	private void rebuildActiveProfileCache()
+	{
+		Set<Integer> itemIds = new HashSet<>();
+		List<ActiveProfileData> profiles = new ArrayList<>();
+		Set<String> validNames = new LinkedHashSet<>();
+		for (String profileName : activeProfileNames)
+		{
+			Set<Integer> ids = savedProfiles.get(profileName);
+			if (ids == null)
+			{
+				continue;
+			}
+
+			validNames.add(profileName);
+			Set<Integer> regionIds = savedProfileRegions.containsKey(profileName)
+				? savedProfileRegions.get(profileName)
+				: Collections.emptySet();
+			ProfileBoundary boundary = copyBoundary(savedProfileBoundaries.get(profileName));
+			profiles.add(new ActiveProfileData(profileName, ids, regionIds, boundary));
+			itemIds.addAll(ids);
+		}
+
+		activeProfileNames = Collections.unmodifiableSet(validNames);
+		activeProfileItemIds = Collections.unmodifiableSet(itemIds);
+		activeProfiles = Collections.unmodifiableList(profiles);
 	}
 
 	private void persistGlobalHiddenItemIds(Set<Integer> ids)
@@ -2222,7 +2786,7 @@ public class HideGroundItemsPlugin extends Plugin
 		setHiddenItemIdsConfiguration(value, configManager.getRSProfileKey());
 	}
 
-	private void persistActiveProfile(String profileName)
+	private void persistActiveProfiles(Collection<String> profileNames)
 	{
 		String profileKey = configManager.getRSProfileKey();
 		if (profileKey == null)
@@ -2235,7 +2799,7 @@ public class HideGroundItemsPlugin extends Plugin
 			configWrite = configWrite.handle((ignored, error) -> null)
 				.thenRunAsync(() ->
 				{
-					if (profileName == null)
+					if (profileNames.isEmpty())
 					{
 						configManager.unsetConfiguration(
 							HideGroundItemsConfig.GROUP, profileKey, ACTIVE_PROFILE_CONFIG_KEY);
@@ -2243,7 +2807,8 @@ public class HideGroundItemsPlugin extends Plugin
 					else
 					{
 						configManager.setConfiguration(
-							HideGroundItemsConfig.GROUP, profileKey, ACTIVE_PROFILE_CONFIG_KEY, profileName);
+							HideGroundItemsConfig.GROUP, profileKey, ACTIVE_PROFILE_CONFIG_KEY,
+							gson.toJson(profileNames));
 					}
 				}, executor);
 		}
@@ -2317,18 +2882,8 @@ public class HideGroundItemsPlugin extends Plugin
 			}
 		}
 		savedProfileBoundaries = Collections.unmodifiableMap(boundaryCopy);
-		if (activeProfileName != null)
-		{
-			Set<Integer> activeIds = copy.get(activeProfileName);
-			activeProfileItemIds = activeIds == null
-				? Collections.emptySet()
-				: Collections.unmodifiableSet(new HashSet<>(activeIds));
-			activeProfileBoundary = copyBoundary(boundaryCopy.get(activeProfileName));
-			activeProfileRegionIds = regionCopy.containsKey(activeProfileName)
-				? Collections.unmodifiableSet(new HashSet<>(regionCopy.get(activeProfileName)))
-				: Collections.emptySet();
-			rebuildEffectiveHiddenItems();
-		}
+		rebuildActiveProfileCache();
+		rebuildEffectiveHiddenItems();
 		savedProfilesLoaded = true;
 		panel.refresh();
 
@@ -2468,24 +3023,46 @@ public class HideGroundItemsPlugin extends Plugin
 
 	private void loadActiveProfile()
 	{
-		String name = configManager.getRSProfileConfiguration(
+		String configured = configManager.getRSProfileConfiguration(
 			HideGroundItemsConfig.GROUP, ACTIVE_PROFILE_CONFIG_KEY);
-		if (name != null && savedProfiles.containsKey(name))
+		Set<String> names = new LinkedHashSet<>();
+		if (configured != null && !configured.trim().isEmpty())
 		{
-			activeProfileName = name;
-			activeProfileItemIds = Collections.unmodifiableSet(new HashSet<>(savedProfiles.get(name)));
-			activeProfileBoundary = copyBoundary(savedProfileBoundaries.get(name));
-			activeProfileRegionIds = savedProfileRegions.containsKey(name)
-				? Collections.unmodifiableSet(new HashSet<>(savedProfileRegions.get(name)))
-				: Collections.emptySet();
+			try
+			{
+				if (configured.trim().startsWith("["))
+				{
+					List<String> decoded = gson.fromJson(configured,
+						new TypeToken<List<String>>() { }.getType());
+					if (decoded != null)
+					{
+						for (String name : decoded)
+						{
+							String normalized = normalizeProfileName(name);
+							if (normalized != null && savedProfiles.containsKey(normalized))
+							{
+								names.add(normalized);
+							}
+						}
+					}
+				}
+				else
+				{
+					String normalized = normalizeProfileName(configured);
+					if (normalized != null && savedProfiles.containsKey(normalized))
+					{
+						names.add(normalized);
+					}
+				}
+			}
+			catch (RuntimeException ex)
+			{
+				log.debug("Unable to load active Hide Ground Items profiles", ex);
+			}
 		}
-		else
-		{
-			activeProfileName = null;
-			activeProfileItemIds = Collections.emptySet();
-			activeProfileBoundary = ProfileBoundary.empty();
-			activeProfileRegionIds = Collections.emptySet();
-		}
+		activeProfileNames = Collections.unmodifiableSet(names);
+		rebuildActiveProfileCache();
+		rebuildEffectiveHiddenItems();
 	}
 
 	private static Set<Integer> normalizeRegionIds(Collection<Integer> regionIds)
@@ -2658,7 +3235,27 @@ public class HideGroundItemsPlugin extends Plugin
 
 	private boolean shouldDraw(Renderable renderable, boolean drawingUI)
 	{
-		return !(renderable instanceof TileItem && isHidden((TileItem) renderable));
+		return !(renderable instanceof TileItem && isHiddenForRender((TileItem) renderable));
+	}
+
+	private boolean isHiddenForRender(TileItem item)
+	{
+		return isHidden(item)
+			|| (revealHiddenItemsHotkeyPressed && isHiddenIgnoringReveal(item));
+	}
+
+	static final class RevealItemHitbox
+	{
+		final java.awt.Rectangle bounds;
+		final int itemId;
+		final boolean remove;
+
+		RevealItemHitbox(java.awt.Rectangle bounds, int itemId, boolean remove)
+		{
+			this.bounds = bounds;
+			this.itemId = itemId;
+			this.remove = remove;
+		}
 	}
 
 	private BufferedImage createIcon()

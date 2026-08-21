@@ -6,14 +6,19 @@ import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Font;
+import java.awt.HeadlessException;
 import java.awt.Insets;
+import java.awt.GridLayout;
 import java.awt.RenderingHints;
 import java.awt.Rectangle;
+import java.awt.Toolkit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.inject.Inject;
 import javax.swing.BorderFactory;
 
@@ -22,6 +27,7 @@ import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JTabbedPane;
+import javax.swing.JSplitPane;
 import javax.swing.JScrollPane;
 import javax.swing.Scrollable;
 import javax.swing.ScrollPaneConstants;
@@ -33,16 +39,32 @@ import javax.swing.JToggleButton;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.plaf.basic.BasicTabbedPaneUI;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.PluginPanel;
+import net.runelite.api.gameval.ItemID;
 
 class HideGroundItemsPanel extends PluginPanel
 {
 	private static final Color PANEL_BACKGROUND = ColorScheme.DARK_GRAY_COLOR;
+	private static final Color ACTION_BLUE = new Color(90, 165, 255);
+	private static final Color GLOBAL_PROFILE_SCOPE = new Color(55, 85, 135);
+	private static final Color SCOPED_PROFILE_SCOPE = new Color(85, 175, 105);
+	private static final List<Integer> POPULAR_ITEM_IDS = Arrays.asList(
+		ItemID.BONES,
+		ItemID.BODYRUNE,
+		ItemID.BRONZE_AXE,
+		ItemID.LOGS,
+		ItemID.COAL,
+		ItemID.FEATHER,
+		ItemID.RAW_SHRIMP,
+		ItemID.ASHES);
 
 	private final HideGroundItemsPlugin plugin;
 	private final ItemManager itemManager;
@@ -51,6 +73,7 @@ class HideGroundItemsPanel extends PluginPanel
 	private final JToggleButton hideListed = new RuneLiteToggle();
 	private final JToggleButton hideGroundItemLabels = new RuneLiteToggle();
 	private final JToggleButton hideGroundItemsPluginItems = new RuneLiteToggle();
+	private final JToggleButton showProfileHiddenItems = new RuneLiteToggle();
 	private final HintTextField itemField = new HintTextField("Type items here");
 	private final JLabel message = new JLabel();
 	private final JTextArea labelWarning = new JTextArea();
@@ -59,11 +82,29 @@ class HideGroundItemsPanel extends PluginPanel
 	private final JPanel itemList = new JPanel();
 	private final JPanel hiddenBody = new JPanel();
 	private final HintTextField profileNameField = new HintTextField("Profile name");
-	private final HintTextField regionIdsField = new HintTextField("Region IDs (optional)");
-	private final JLabel profileMessage = new JLabel();
+	private final JLabel profileMessage = new JLabel()
+	{
+		@Override
+		public void setText(String text)
+		{
+			super.setText(text);
+			setVisible(text != null && !text.isEmpty());
+		}
+	};
+	private final JLabel profileEditMessage = new JLabel()
+	{
+		@Override
+		public void setText(String text)
+		{
+			super.setText(text);
+			setVisible(text != null && !text.isEmpty());
+		}
+	};
 	private final JPanel profileList = new JPanel();
 	private final JPanel profileSearchResults = new JPanel();
+	private final JScrollPane profileSearchScroll = new JScrollPane(profileSearchResults);
 	private final JPanel profileItemList = new JPanel();
+	private final JScrollPane profileItemScroll = new JScrollPane(profileItemList);
 	private final JPanel profileEditor = new JPanel();
 	private final JPanel profileTop = new JPanel(new BorderLayout());
 	private final JPanel profileCreateForm = new JPanel(new BorderLayout(0, 3));
@@ -71,15 +112,17 @@ class HideGroundItemsPanel extends PluginPanel
 	private final HintTextField profileSearchField = new HintTextField("Search items to add");
 	private final HintTextField profileEditRegionField = new HintTextField("Region IDs (optional)");
 	private final HintTextField profileEditNameField = new HintTextField("Profile name");
-	private final JButton selectBoundary = new JButton("Select tiles");
+	private final JButton drawTiles = new JButton("Tiles");
+	private final JButton drawPolygon = new JButton("Polygons");
 	private final JButton clearBoundary = new JButton("Clear");
-	private final JLabel boundaryMessage = new JLabel();
 	private final JPanel profileViews = new JPanel(new java.awt.CardLayout());
 	private final JTabbedPane tabs = new JTabbedPane();
 	private final Timer searchTimer;
 	private final Timer profileSearchTimer;
+	private final Timer profileAutoSaveTimer;
 	private boolean updating;
 	private String editingProfileName;
+	private boolean moveGlobalItemsOnSave;
 	private Boolean renderedGroupItemsByName;
 
 	@Inject
@@ -92,6 +135,30 @@ class HideGroundItemsPanel extends PluginPanel
 		searchTimer.setRepeats(false);
 		profileSearchTimer = new Timer(250, e -> searchProfileAsYouType());
 		profileSearchTimer.setRepeats(false);
+		profileAutoSaveTimer = new Timer(900, e -> autoSaveEditedProfile());
+		profileAutoSaveTimer.setRepeats(false);
+		DocumentListener profileAutoSaveListener = new DocumentListener()
+		{
+			@Override
+			public void insertUpdate(DocumentEvent event)
+			{
+				scheduleProfileAutoSave();
+			}
+
+			@Override
+			public void removeUpdate(DocumentEvent event)
+			{
+				scheduleProfileAutoSave();
+			}
+
+			@Override
+			public void changedUpdate(DocumentEvent event)
+			{
+				scheduleProfileAutoSave();
+			}
+		};
+		profileEditNameField.getDocument().addDocumentListener(profileAutoSaveListener);
+		profileEditRegionField.getDocument().addDocumentListener(profileAutoSaveListener);
 		setLayout(new BorderLayout(0, 6));
 		setBackground(PANEL_BACKGROUND);
 		setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
@@ -138,13 +205,22 @@ class HideGroundItemsPanel extends PluginPanel
 			}
 		});
 
+		showProfileHiddenItems.addActionListener(e ->
+		{
+			if (!updating)
+			{
+				plugin.setShowProfileHiddenItemsWhileEditing(showProfileHiddenItems.isSelected());
+			}
+		});
+
+		hideListed.setToolTipText("Hides items from the global Hidden list and active profiles");
 		controls.add(toggleRow("Hide all ground items", hideAll), controlConstraints);
 		controlConstraints.gridy++;
 		controls.add(toggleRow("Hide listed items", hideListed), controlConstraints);
 		controlConstraints.gridy++;
 		controls.add(toggleRow("Hide ground item labels", hideGroundItemLabels), controlConstraints);
 		controlConstraints.gridy++;
-		controls.add(toggleRow("<html>Hide Objects From Ground<br>Items Plugin's Hidden List</html>", hideGroundItemsPluginItems), controlConstraints);
+		controls.add(toggleRow("<html>Hide objects from the <b>Ground<br>Items</b> plugin's hidden list</html>", hideGroundItemsPluginItems), controlConstraints);
 		controlConstraints.gridy++;
 		labelWarning.setLineWrap(true);
 		labelWarning.setWrapStyleWord(true);
@@ -154,7 +230,7 @@ class HideGroundItemsPanel extends PluginPanel
 		labelWarning.setRows(2);
 		labelWarning.setColumns(0);
 		labelWarning.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
-		labelWarning.setFont(new JLabel().getFont());
+		labelWarning.setFont(labelWarning.getFont().deriveFont(Font.PLAIN, 12f));
 		labelWarning.setMargin(new java.awt.Insets(2, 0, 2, 0));
 		labelWarning.setBorder(new EmptyBorder(2, 0, 4, 0));
 		labelWarning.setAlignmentX(LEFT_ALIGNMENT);
@@ -204,6 +280,7 @@ class HideGroundItemsPanel extends PluginPanel
 		addPanel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
 		addPanel.setAlignmentX(LEFT_ALIGNMENT);
 		message.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		message.setFont(message.getFont().deriveFont(Font.PLAIN, 12f));
 		message.setBorder(new EmptyBorder(4, 4, 4, 4));
 		message.setAlignmentX(LEFT_ALIGNMENT);
 		JPanel controlSection = new JPanel(new BorderLayout(0, 4));
@@ -250,51 +327,46 @@ class HideGroundItemsPanel extends PluginPanel
 		profileList.setAlignmentX(LEFT_ALIGNMENT);
 		JPanel profileControls = new JPanel(new BorderLayout(4, 0));
 		profileControls.setBackground(PANEL_BACKGROUND);
-		profileNameField.setToolTipText("Create a new blank profile with this name");
-		regionIdsField.setToolTipText("Optional whole-region IDs where this profile is active; separate multiple IDs with commas");
-		profileNameField.addActionListener(e -> saveProfile());
+		profileNameField.setToolTipText("Create a new profile with this name");
+		profileNameField.addActionListener(e -> createProfileDraft());
 		profileControls.add(profileNameField, BorderLayout.CENTER);
-		JButton saveProfile = new JButton("Save");
-		setSearchButtonSize(saveProfile, 54);
-		saveProfile.setToolTipText("Save the current hidden-item list");
-		saveProfile.addActionListener(e -> saveProfile());
+		JButton saveProfile = new JButton("Create");
+		setSearchButtonSize(saveProfile, 58);
+		setBoldButtonFont(saveProfile);
+		saveProfile.setToolTipText("Create a new profile and open its editor");
+		saveProfile.addActionListener(e -> createProfileDraft());
 		JPanel profileActions = new JPanel(new BorderLayout(3, 0));
 		profileActions.setBackground(PANEL_BACKGROUND);
 		profileActions.add(saveProfile, BorderLayout.WEST);
-		JButton importProfile = new JButton("+");
-		setActionButtonSize(importProfile);
-		importProfile.setForeground(Color.WHITE);
-		importProfile.setToolTipText("Import a profile from JSON");
+		JButton importProfile = new JButton("Import");
+		setSearchButtonSize(importProfile, 54);
+		setBoldButtonFont(importProfile);
+		importProfile.setForeground(ACTION_BLUE);
+		importProfile.setToolTipText("Import profile JSON from the clipboard");
 		importProfile.addActionListener(e -> importProfile());
 		profileActions.add(importProfile, BorderLayout.EAST);
-		if (plugin.isDeveloperMode())
-		{
-			JButton demoProfile = new JButton("Araxytes");
-			setSearchButtonSize(demoProfile, 62);
-			demoProfile.setToolTipText("Install the Araxytes demo profile");
-			demoProfile.addActionListener(e -> installAraxyteDemoProfile());
-			profileActions.add(demoProfile, BorderLayout.CENTER);
-		}
 		profileControls.add(profileActions, BorderLayout.EAST);
-		regionIdsField.setPreferredSize(new Dimension(0, 24));
 		profileMessage.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		profileMessage.setFont(profileMessage.getFont().deriveFont(Font.PLAIN, 12f));
 		profileMessage.setBorder(new EmptyBorder(4, 2, 6, 2));
+		profileMessage.setVisible(false);
 		profileCreateForm.setBackground(PANEL_BACKGROUND);
 		profileCreateForm.setBorder(BorderFactory.createLineBorder(ColorScheme.MEDIUM_GRAY_COLOR));
 		profileCreateForm.add(profileControls, BorderLayout.NORTH);
-		profileCreateForm.add(createRegionInput(regionIdsField), BorderLayout.CENTER);
 		profileCreateForm.setAlignmentX(LEFT_ALIGNMENT);
-		profileCreateForm.setMaximumSize(new Dimension(Integer.MAX_VALUE, 54));
+		profileCreateForm.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
 		profileCreateForm.setVisible(false);
 		profileTop.setBackground(PANEL_BACKGROUND);
 		JPanel profileCreateHeader = new JPanel(new BorderLayout(4, 0));
 		profileCreateHeader.setBackground(PANEL_BACKGROUND);
-		JLabel createProfileLabel = new JLabel("New blank profile");
+		profileCreateHeader.setBorder(new EmptyBorder(0, 0, 0, 5));
+			JLabel createProfileLabel = new JLabel("Create new profile");
 		createProfileLabel.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		createProfileLabel.setFont(createProfileLabel.getFont().deriveFont(Font.PLAIN, 13f));
 		profileCreateHeader.add(createProfileLabel, BorderLayout.CENTER);
 		setActionButtonSize(profileCreateToggle);
 		profileCreateToggle.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
-		profileCreateToggle.setToolTipText("Create a new blank profile");
+		profileCreateToggle.setToolTipText("Create a new profile");
 		profileCreateToggle.addActionListener(e ->
 		{
 			boolean visible = !profileCreateForm.isVisible();
@@ -322,53 +394,84 @@ class HideGroundItemsPanel extends PluginPanel
 		profileEditNameField.setMinimumSize(new Dimension(0, 24));
 		profileEditNameField.setPreferredSize(new Dimension(0, 24));
 		editorHeader.add(profileEditNameField, BorderLayout.CENTER);
-		JButton editorSave = new JButton("Save");
-		setSearchButtonSize(editorSave, 54);
-		editorSave.addActionListener(e -> saveEditedProfile());
-		JButton editorCancel = new JButton("Cancel");
-		setSearchButtonSize(editorCancel, 58);
-		editorCancel.addActionListener(e -> cancelEditedProfile());
-		JPanel editorActions = new JPanel(new BorderLayout(3, 0));
-		editorActions.setBackground(PANEL_BACKGROUND);
-		editorActions.add(editorSave, BorderLayout.WEST);
-		editorActions.add(editorCancel, BorderLayout.EAST);
-		editorHeader.add(editorActions, BorderLayout.EAST);
+		profileEditMessage.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
+		profileEditMessage.setFont(profileEditMessage.getFont().deriveFont(Font.PLAIN, 11f));
+		profileEditMessage.setBorder(new EmptyBorder(0, 2, 0, 2));
+		JButton editorDone = new JButton("Done");
+		setSearchButtonSize(editorDone, 54);
+		setBoldButtonFont(editorDone);
+		editorDone.setToolTipText("Finish editing; changes are saved automatically");
+		editorDone.addActionListener(e -> finishEditedProfile());
+		editorHeader.add(editorDone, BorderLayout.EAST);
 		profileEditor.add(editorHeader, BorderLayout.NORTH);
 
-		JPanel editorContent = new JPanel();
-		editorContent.setLayout(new javax.swing.BoxLayout(editorContent, javax.swing.BoxLayout.Y_AXIS));
+		JPanel editorContent = new JPanel(new BorderLayout(0, 4));
 		editorContent.setBackground(PANEL_BACKGROUND);
+		JPanel editorTop = new JPanel();
+		editorTop.setLayout(new javax.swing.BoxLayout(editorTop, javax.swing.BoxLayout.Y_AXIS));
+		editorTop.setBackground(PANEL_BACKGROUND);
 		profileEditRegionField.setToolTipText("Optional whole-region IDs where this profile is active");
 		profileEditRegionField.setMinimumSize(new Dimension(0, 24));
 		profileEditRegionField.setPreferredSize(new Dimension(0, 24));
-		editorContent.add(createRegionInput(profileEditRegionField));
+		JPanel boundariesPanel = new JPanel(new java.awt.GridBagLayout());
+		boundariesPanel.setBackground(PANEL_BACKGROUND);
+		javax.swing.border.TitledBorder boundariesBorder = BorderFactory.createTitledBorder(
+			BorderFactory.createLineBorder(ColorScheme.MEDIUM_GRAY_COLOR), "Draw Boundaries");
+		boundariesBorder.setTitleColor(ColorScheme.LIGHT_GRAY_COLOR);
+		boundariesBorder.setTitleFont(getFont().deriveFont(Font.PLAIN, 12f));
+		boundariesPanel.setBorder(BorderFactory.createCompoundBorder(
+			boundariesBorder, new EmptyBorder(1, 2, 2, 2)));
+		boundariesPanel.setAlignmentX(LEFT_ALIGNMENT);
+		java.awt.GridBagConstraints boundaryConstraints = new java.awt.GridBagConstraints();
+		boundaryConstraints.gridx = 0;
+		boundaryConstraints.weightx = 1;
+		boundaryConstraints.fill = java.awt.GridBagConstraints.HORIZONTAL;
+		boundaryConstraints.anchor = java.awt.GridBagConstraints.WEST;
+		boundaryConstraints.insets = new Insets(0, 0, 0, 0);
+		JButton moveHiddenItems = new JButton("Move Hidden tab items to this profile");
+		setFullWidthProfileButtonSize(moveHiddenItems);
+		moveHiddenItems.setToolTipText("Move the entire global Hidden items list into this profile");
+		moveHiddenItems.addActionListener(e -> confirmMoveGlobalHiddenItems());
+		JPanel moveHiddenRow = new JPanel(new BorderLayout());
+		moveHiddenRow.setBackground(PANEL_BACKGROUND);
+		moveHiddenRow.setBorder(new EmptyBorder(4, 0, 0, 4));
+		moveHiddenRow.setAlignmentX(LEFT_ALIGNMENT);
+		moveHiddenRow.setMinimumSize(new Dimension(0, 28));
+		moveHiddenRow.setPreferredSize(new Dimension(0, 28));
+		moveHiddenRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
+		moveHiddenRow.add(moveHiddenItems, BorderLayout.CENTER);
 		JPanel boundaryControls = new JPanel(new BorderLayout(4, 0));
 		boundaryControls.setBackground(PANEL_BACKGROUND);
-		selectBoundary.setToolTipText("Enter tile selection mode in the game scene");
-		setSearchButtonSize(selectBoundary, 78);
-		selectBoundary.addActionListener(e ->
-		{
-			if (plugin.isBoundarySelectionActive())
-			{
-				plugin.finishBoundarySelection();
-			}
-			else if (!plugin.beginBoundarySelection())
-			{
-				profileMessage.setText("Log in and open a profile editor before selecting tiles.");
-			}
-			refreshBoundaryControls();
-		});
-		boundaryControls.add(selectBoundary, BorderLayout.WEST);
+		setStretchableBoundaryButtonSize(drawTiles, 58);
+		setBoldButtonFont(drawTiles);
+		drawTiles.setToolTipText("Draw or toggle individual tiles and rectangles");
+		drawTiles.addActionListener(e -> toggleBoundarySelection(false));
+		setStretchableBoundaryButtonSize(drawPolygon, 70);
+		setBoldButtonFont(drawPolygon);
+		drawPolygon.setToolTipText("Draw a boundary by clicking polygon vertices");
+		drawPolygon.addActionListener(e -> toggleBoundarySelection(true));
+		JPanel drawControls = new JPanel(new GridLayout(1, 2, 4, 0));
+		drawControls.setBackground(PANEL_BACKGROUND);
+		drawControls.add(drawTiles);
+		drawControls.add(drawPolygon);
+		boundaryControls.add(drawControls, BorderLayout.CENTER);
 		setSearchButtonSize(clearBoundary, 54);
-		clearBoundary.setToolTipText("Clear this profile's regions, tiles, and polygons");
-		clearBoundary.addActionListener(e -> plugin.clearProfileBoundary());
+		setBoldButtonFont(clearBoundary);
+		clearBoundary.setToolTipText("Clear this profile's selected tile boundaries");
+		clearBoundary.addActionListener(e -> confirmClearProfileBoundary());
 		boundaryControls.add(clearBoundary, BorderLayout.EAST);
-		boundaryMessage.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
-		boundaryMessage.setBorder(new EmptyBorder(2, 2, 2, 2));
-		boundaryControls.add(boundaryMessage, BorderLayout.CENTER);
 		boundaryControls.setAlignmentX(LEFT_ALIGNMENT);
 		boundaryControls.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
-		editorContent.add(boundaryControls);
+		boundaryConstraints.gridy = 0;
+		boundariesPanel.add(boundaryControls, boundaryConstraints);
+		boundaryConstraints.gridy++;
+		boundariesPanel.add(createRegionInput(profileEditRegionField), boundaryConstraints);
+		showProfileHiddenItems.setToolTipText("Show items hidden by the current profile while editing");
+		boundaryConstraints.gridy++;
+		boundariesPanel.add(toggleRow("Show profile hidden items", showProfileHiddenItems), boundaryConstraints);
+		editorTop.add(boundariesPanel);
+		editorTop.add(moveHiddenRow);
+		editorTop.add(javax.swing.Box.createVerticalStrut(4));
 		JPanel profileSearchControls = new JPanel(new BorderLayout(4, 0));
 		profileSearchControls.setBackground(PANEL_BACKGROUND);
 		profileSearchField.setMinimumSize(new Dimension(0, 24));
@@ -376,42 +479,63 @@ class HideGroundItemsPanel extends PluginPanel
 		profileSearchControls.add(profileSearchField, BorderLayout.CENTER);
 		JButton clearProfileSearch = new JButton("Clear");
 		setSearchButtonSize(clearProfileSearch, 54);
+		setBoldButtonFont(clearProfileSearch);
 		clearProfileSearch.addActionListener(e ->
 		{
 			profileSearchField.setText("");
-			profileSearchResults.removeAll();
-			profileSearchResults.revalidate();
-			profileSearchResults.repaint();
+			showPopularItems();
 		});
 		profileSearchControls.add(clearProfileSearch, BorderLayout.EAST);
 		profileSearchControls.setAlignmentX(LEFT_ALIGNMENT);
 		profileSearchControls.setMinimumSize(new Dimension(0, 28));
 		profileSearchControls.setPreferredSize(new Dimension(0, 28));
 		profileSearchControls.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
-		editorContent.add(profileSearchControls);
+		editorTop.add(profileSearchControls);
 		JLabel searchHeader = sectionHeader("Search results");
 		searchHeader.setVisible(true);
 		searchHeader.setAlignmentX(LEFT_ALIGNMENT);
 		searchHeader.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
-		editorContent.add(searchHeader);
 		profileSearchResults.setLayout(new javax.swing.BoxLayout(profileSearchResults, javax.swing.BoxLayout.Y_AXIS));
 		profileSearchResults.setBackground(PANEL_BACKGROUND);
 		profileSearchResults.setAlignmentX(LEFT_ALIGNMENT);
 		profileSearchResults.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-		editorContent.add(profileSearchResults);
+		profileSearchScroll.setBorder(null);
+		profileSearchScroll.setBackground(PANEL_BACKGROUND);
+		profileSearchScroll.setOpaque(false);
+		profileSearchScroll.getViewport().setBackground(PANEL_BACKGROUND);
+		profileSearchScroll.getViewport().setBorder(null);
+		profileSearchScroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
+		profileSearchScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+		profileSearchScroll.setMinimumSize(new Dimension(0, 0));
+		profileSearchScroll.setPreferredSize(new Dimension(0, 150));
+		profileSearchScroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, 150));
+		profileEditMessage.setAlignmentX(LEFT_ALIGNMENT);
+		editorTop.add(profileEditMessage);
+		editorTop.add(searchHeader);
+		editorContent.add(editorTop, BorderLayout.NORTH);
+
 		JLabel itemsHeader = sectionHeader("Profile items");
 		itemsHeader.setVisible(true);
 		itemsHeader.setAlignmentX(LEFT_ALIGNMENT);
 		itemsHeader.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
-		editorContent.add(itemsHeader);
 		profileItemList.setLayout(new javax.swing.BoxLayout(profileItemList, javax.swing.BoxLayout.Y_AXIS));
 		profileItemList.setBackground(PANEL_BACKGROUND);
 		profileItemList.setAlignmentX(LEFT_ALIGNMENT);
 		profileItemList.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-		editorContent.add(profileItemList);
-		editorContent.setAlignmentX(LEFT_ALIGNMENT);
-		editorContent.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
-		profileEditor.add(createScrollPane(editorContent), BorderLayout.CENTER);
+		configureProfileItemScroll();
+		JPanel profileItemsSection = new JPanel(new BorderLayout(0, 2));
+		profileItemsSection.setBackground(PANEL_BACKGROUND);
+		profileItemsSection.add(itemsHeader, BorderLayout.NORTH);
+		profileItemsSection.add(profileItemScroll, BorderLayout.CENTER);
+
+		JSplitPane profileLists = new JSplitPane(
+			JSplitPane.VERTICAL_SPLIT, profileSearchScroll, profileItemsSection);
+		profileLists.setResizeWeight(0.5);
+		profileLists.setDividerSize(4);
+		profileLists.setBorder(null);
+		profileLists.setBackground(PANEL_BACKGROUND);
+		editorContent.add(profileLists, BorderLayout.CENTER);
+		profileEditor.add(editorContent, BorderLayout.CENTER);
 
 		profileViews.setBackground(PANEL_BACKGROUND);
 		profileViews.add(createScrollPane(profileList), "list");
@@ -428,14 +552,14 @@ class HideGroundItemsPanel extends PluginPanel
 		tabs.setOpaque(true);
 		tabs.setBackground(PANEL_BACKGROUND);
 		tabs.setForeground(ColorScheme.TEXT_COLOR);
-		tabs.setFont(tabs.getFont().deriveFont(Font.BOLD, 12f));
+		tabs.setFont(tabs.getFont().deriveFont(Font.PLAIN, 12f));
 		tabs.setBorder(BorderFactory.createEmptyBorder());
 		tabs.setUI(new BasicTabbedPaneUI()
 		{
 			@Override
 			protected Insets getTabInsets(int tabPlacement, int tabIndex)
 			{
-				return new Insets(5, 14, 5, 14);
+				return new Insets(5, 16, 5, 16);
 			}
 
 			@Override
@@ -474,35 +598,61 @@ class HideGroundItemsPanel extends PluginPanel
 		});
 		tabs.addTab("Search", searchBody);
 		tabs.addTab("Hidden", createScrollPane(hiddenBody));
-		 tabs.addTab("Profiles", profileBody);
+		tabs.addTab("Profiles", profileBody);
+		tabs.setToolTipTextAt(2, "Hides items from specific areas only");
 		add(tabs, BorderLayout.CENTER);
 		updateTabAvailability();
 		refresh();
+		showPopularItems();
 	}
 
-	private void saveProfile()
+	private void createProfileDraft()
 	{
 		if (!plugin.isRuneScapeProfileAvailable())
 		{
-			profileMessage.setText("Log in to save profiles.");
+			profileMessage.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
+			profileMessage.setText("Log in to create profiles.");
 			return;
 		}
 
-		if (profileNameField.getText().trim().isEmpty())
+		String profileName = profileNameField.getText().trim();
+		if (profileName.isEmpty())
 		{
+			profileMessage.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
 			profileMessage.setText("Enter a profile name first.");
 			return;
 		}
 
-		plugin.saveProfile(profileNameField.getText(), parseRegionIds(regionIdsField.getText()));
+		if (!plugin.beginNewProfileEdit(profileName))
+		{
+			profileMessage.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
+			profileMessage.setText(plugin.profileNameExists(profileName)
+				? "A profile with this name already exists."
+				: "Profile name is invalid");
+			return;
+		}
+
+		profileMessage.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
 		profileNameField.setText("");
-		regionIdsField.setText("");
 		profileCreateForm.setVisible(false);
 		setActionButtonSymbol(profileCreateToggle, "+");
 		profileTop.revalidate();
 		profileTop.repaint();
-		profileMessage.setText("Profile saved.");
-		refreshProfiles();
+		editingProfileName = null;
+		moveGlobalItemsOnSave = false;
+		profileTop.setVisible(false);
+		profileEditNameField.setText(profileName);
+		profileEditRegionField.setText("");
+		profileSearchField.setText("");
+		showPopularItems();
+		refreshProfileItems();
+		((java.awt.CardLayout) profileViews.getLayout()).show(profileViews, "editor");
+		profileEditor.setVisible(true);
+		profileList.setVisible(false);
+		updateTabAvailability();
+		refreshBoundaryControls();
+		profileEditNameField.requestFocusInWindow();
+		profileEditNameField.selectAll();
 	}
 
 	private void importProfile()
@@ -513,22 +663,14 @@ class HideGroundItemsPanel extends PluginPanel
 			return;
 		}
 
-		JTextArea jsonArea = new JTextArea(12, 38);
-		jsonArea.setLineWrap(false);
-		jsonArea.setWrapStyleWord(false);
-		jsonArea.setText("{\n  \"format\": 2,\n  \"name\": \"\",\n  \"hiddenItemIds\": [],\n  \"regionIds\": [],\n  \"tiles\": [],\n  \"polygons\": []\n}");
-		int choice = JOptionPane.showConfirmDialog(
-			this,
-			new JScrollPane(jsonArea),
-			"Import profile JSON",
-			JOptionPane.OK_CANCEL_OPTION,
-			JOptionPane.PLAIN_MESSAGE);
-		if (choice != JOptionPane.OK_OPTION)
+		String json = readClipboardText();
+		if (json == null || json.trim().isEmpty())
 		{
+			profileMessage.setText("The clipboard does not contain profile JSON.");
 			return;
 		}
 
-		HideGroundItemsPlugin.ProfileImportResult result = plugin.importProfileJson(jsonArea.getText());
+		HideGroundItemsPlugin.ProfileImportResult result = plugin.importProfileJson(json);
 		if (result.existing)
 		{
 			int overwrite = JOptionPane.showConfirmDialog(
@@ -539,7 +681,7 @@ class HideGroundItemsPanel extends PluginPanel
 				JOptionPane.WARNING_MESSAGE);
 			if (overwrite == JOptionPane.YES_OPTION)
 			{
-				result = plugin.importProfileJson(jsonArea.getText(), true);
+				result = plugin.importProfileJson(json, true);
 			}
 		}
 
@@ -551,25 +693,22 @@ class HideGroundItemsPanel extends PluginPanel
 		refreshProfiles();
 	}
 
-	private void installAraxyteDemoProfile()
+	private String readClipboardText()
 	{
-		HideGroundItemsPlugin.ProfileImportResult result = plugin.installAraxyteDemoProfile();
-		if (result.existing)
+		try
 		{
-			int overwrite = JOptionPane.showConfirmDialog(
-				this,
-				"A profile named \"Araxytes\" already exists. Overwrite it?",
-				"Install Araxytes profile",
-				JOptionPane.YES_NO_OPTION,
-				JOptionPane.WARNING_MESSAGE);
-			if (overwrite == JOptionPane.YES_OPTION)
+			Transferable contents = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+			if (contents == null || !contents.isDataFlavorSupported(DataFlavor.stringFlavor))
 			{
-				result = plugin.overwriteAraxyteDemoProfile();
+				return null;
 			}
+			return (String) contents.getTransferData(DataFlavor.stringFlavor);
 		}
-
-		profileMessage.setText(result.message);
-		refreshProfiles();
+		catch (HeadlessException | IllegalStateException | java.awt.datatransfer.UnsupportedFlavorException | java.io.IOException ex)
+		{
+			profileMessage.setText("Unable to read profile JSON from the clipboard.");
+			return null;
+		}
 	}
 
 	private void refreshProfiles()
@@ -589,44 +728,52 @@ class HideGroundItemsPanel extends PluginPanel
 			row.setBorder(new EmptyBorder(2, 2, 2, 2));
 			JLabel name = new JLabel(profileName);
 			name.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+			name.setFont(name.getFont().deriveFont(Font.BOLD, 13f));
 			List<Integer> regionIds = plugin.getSavedProfileRegions(profileName);
 			String boundarySummary = plugin.getSavedProfileBoundarySummary(profileName);
+			boolean hasRegions = !regionIds.isEmpty();
+			boolean hasBoundaries = !boundarySummary.isEmpty();
+			Color scopeColor = hasRegions || hasBoundaries
+				? SCOPED_PROFILE_SCOPE : GLOBAL_PROFILE_SCOPE;
+			String scopeTooltip = hasBoundaries
+				? "Boundary profile: " + boundarySummary
+				: hasRegions ? "Region profile: Region IDs " + regionIds
+				: "Global profile: applies everywhere";
+			name.setBorder(BorderFactory.createMatteBorder(0, 0, 2, 0, scopeColor));
 			if (!regionIds.isEmpty() || !boundarySummary.isEmpty())
 			{
 				name.setToolTipText((regionIds.isEmpty() ? "" : "Region IDs: " + regionIds)
 					+ (boundarySummary.isEmpty() ? "" : (regionIds.isEmpty() ? "" : "; ") + boundarySummary));
+			}
+			else
+			{
+				name.setToolTipText(scopeTooltip);
 			}
 			row.add(name, BorderLayout.CENTER);
 
 			JPanel actions = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 3, 0));
 			actions.setBackground(PANEL_BACKGROUND);
 			JToggleButton active = new RuneLiteToggle();
-			active.setSelected(profileName.equals(plugin.getActiveProfileName()));
+			active.setSelected(plugin.isProfileActive(profileName));
 			active.setToolTipText("Activate this profile");
 			active.addActionListener(e ->
 			{
-				if (active.isSelected())
-				{
-					plugin.loadProfile(profileName);
-					profileMessage.setText("Active profile: " + profileName);
-				}
-				else
-				{
-					plugin.unloadProfile();
-					profileMessage.setText("No profile active.");
-				}
+				plugin.setProfileActive(profileName, active.isSelected());
+				profileMessage.setText("");
 				refreshProfiles();
 			});
 			actions.add(active);
 			JButton edit = new JButton("Edit");
 			setSearchButtonSize(edit, 42);
+			setBoldButtonFont(edit);
 			edit.setToolTipText("Edit this profile");
 			edit.addActionListener(e -> beginEditedProfile(profileName));
 			actions.add(edit);
-			JButton export = new JButton("JSON");
+			JButton export = new JButton("Copy");
 			setSearchButtonSize(export, 44);
-			export.setToolTipText("Show this profile as portable JSON");
-			export.addActionListener(e -> showExportedProfile(profileName));
+			setBoldButtonFont(export);
+			export.setToolTipText("Copy this profile as portable JSON");
+			export.addActionListener(e -> copyProfileJson(profileName));
 			actions.add(export);
 			JButton delete = new JButton("-");
 			setActionButtonSize(delete);
@@ -646,7 +793,7 @@ class HideGroundItemsPanel extends PluginPanel
 				}
 
 				plugin.deleteProfile(profileName);
-				profileMessage.setText("Deleted: " + profileName);
+				profileMessage.setText("");
 				refreshProfiles();
 			});
 			actions.add(delete);
@@ -658,10 +805,10 @@ class HideGroundItemsPanel extends PluginPanel
 		if (profileNames.isEmpty())
 		{
 			profileMessage.setText(plugin.isRuneScapeProfileAvailable()
-				? "Save the current hidden-item list as a profile."
-				: "Log in to save profiles.");
+				? ""
+				: "Log in to load your profiles.");
 		}
-		else if ("Log in to save profiles.".equals(profileMessage.getText()))
+		else if ("Log in to load your profiles.".equals(profileMessage.getText()))
 		{
 			// The panel can be opened before login. Clear the pre-login message once
 			// the saved profiles for the logged-in RuneScape account are available.
@@ -671,16 +818,18 @@ class HideGroundItemsPanel extends PluginPanel
 		profileList.repaint();
 	}
 
-	private void showExportedProfile(String profileName)
+	private void copyProfileJson(String profileName)
 	{
-		JTextArea jsonArea = new JTextArea(16, 42);
-		jsonArea.setLineWrap(false);
-		jsonArea.setWrapStyleWord(false);
-		jsonArea.setEditable(false);
-		jsonArea.setText(plugin.exportProfileJson(profileName));
-		jsonArea.selectAll();
-		JOptionPane.showMessageDialog(this, new JScrollPane(jsonArea),
-			"Export profile JSON (Ctrl+C to copy)", JOptionPane.PLAIN_MESSAGE);
+		try
+		{
+			Toolkit.getDefaultToolkit().getSystemClipboard().setContents(
+				new StringSelection(plugin.exportProfileJson(profileName)), null);
+			profileMessage.setText("Copied JSON for " + profileName);
+		}
+		catch (HeadlessException | IllegalStateException ex)
+		{
+			profileMessage.setText("Unable to copy profile JSON to the clipboard.");
+		}
 	}
 
 	private void beginEditedProfile(String profileName)
@@ -692,6 +841,7 @@ class HideGroundItemsPanel extends PluginPanel
 		}
 
 		editingProfileName = profileName;
+		moveGlobalItemsOnSave = false;
 		plugin.beginProfileEdit(profileName);
 		profileCreateForm.setVisible(false);
 		setActionButtonSymbol(profileCreateToggle, "+");
@@ -699,7 +849,7 @@ class HideGroundItemsPanel extends PluginPanel
 		profileEditNameField.setText(profileName);
 		profileEditRegionField.setText(joinIds(plugin.getSavedProfileRegions(profileName)));
 		profileSearchField.setText("");
-		profileSearchResults.removeAll();
+		showPopularItems();
 		refreshProfileItems();
 		((java.awt.CardLayout) profileViews.getLayout()).show(profileViews, "editor");
 		profileEditor.setVisible(true);
@@ -710,31 +860,70 @@ class HideGroundItemsPanel extends PluginPanel
 		profileEditNameField.selectAll();
 	}
 
-	private void saveEditedProfile()
+	void scheduleProfileAutoSave()
 	{
-		if (editingProfileName == null)
+		if (!SwingUtilities.isEventDispatchThread())
 		{
+			SwingUtilities.invokeLater(this::scheduleProfileAutoSave);
 			return;
+		}
+
+		if (plugin.isProfileEditing())
+		{
+			profileAutoSaveTimer.restart();
+		}
+	}
+
+	private boolean autoSaveEditedProfile()
+	{
+		if (!plugin.isProfileEditing() || plugin.isBoundarySelectionActive())
+		{
+			return false;
 		}
 
 		String newProfileName = profileEditNameField.getText().trim();
 		if (newProfileName.isEmpty())
 		{
-			profileMessage.setText("Enter a profile name before saving.");
-			profileEditNameField.requestFocusInWindow();
-			return;
+			profileEditMessage.setText("Enter a profile name.");
+			return false;
 		}
 
-		String savedProfileName = plugin.saveProfileEdit(
+		String savedProfileName = plugin.autoSaveProfileEdit(
 			editingProfileName, newProfileName, parseRegionIds(profileEditRegionField.getText()));
 		if (savedProfileName == null)
 		{
-			profileMessage.setText("That profile name is already in use or invalid.");
-			profileEditNameField.requestFocusInWindow();
+			profileEditMessage.setText("A profile with this name already exists or is invalid.");
+			return false;
+		}
+
+		editingProfileName = savedProfileName;
+		profileEditMessage.setText("");
+		if (moveGlobalItemsOnSave)
+		{
+			plugin.clearGlobalHiddenItems();
+			moveGlobalItemsOnSave = false;
+		}
+		return true;
+	}
+
+	private void finishEditedProfile()
+	{
+		if (!plugin.isProfileEditing())
+		{
 			return;
 		}
 
-		profileMessage.setText("Saved: " + savedProfileName);
+		if (plugin.isBoundarySelectionActive())
+		{
+			plugin.finishBoundarySelection();
+		}
+		profileAutoSaveTimer.stop();
+		if (!autoSaveEditedProfile())
+		{
+			return;
+		}
+
+		plugin.endProfileEdit();
 		editingProfileName = null;
 		profileCreateForm.setVisible(false);
 		setActionButtonSymbol(profileCreateToggle, "+");
@@ -747,31 +936,115 @@ class HideGroundItemsPanel extends PluginPanel
 		refreshProfiles();
 	}
 
-	private void cancelEditedProfile()
+	private void confirmMoveGlobalHiddenItems()
 	{
-		plugin.cancelProfileEdit();
-		editingProfileName = null;
-		profileCreateForm.setVisible(false);
-		setActionButtonSymbol(profileCreateToggle, "+");
-		profileTop.setVisible(true);
-		profileEditor.setVisible(false);
-		profileList.setVisible(true);
-		((java.awt.CardLayout) profileViews.getLayout()).show(profileViews, "list");
-		updateTabAvailability();
-		refreshBoundaryControls();
-		refreshProfiles();
+		if (!plugin.isProfileEditing())
+		{
+			return;
+		}
+
+		String profileName = profileEditNameField.getText().trim();
+
+		Set<Integer> globalItemIds = plugin.getGlobalHiddenItemIds();
+		if (globalItemIds.isEmpty())
+		{
+			profileMessage.setText("The global Hidden items list is empty.");
+			return;
+		}
+
+		JPanel iconGrid = createHiddenItemIconGrid(globalItemIds);
+		int itemCount = iconGrid.getComponentCount();
+		JPanel confirmation = new JPanel(new BorderLayout(0, 8));
+		confirmation.setBackground(PANEL_BACKGROUND);
+		JLabel confirmationText = new JLabel("<html>Move all " + itemCount
+			+ " global Hidden item" + (itemCount == 1 ? "" : "s") + " into \"" + escape(profileName)
+			+ "\"?<br><br>The profile will be saved automatically and the global Hidden items list will be cleared.</html>");
+		confirmationText.setFont(confirmationText.getFont().deriveFont(Font.PLAIN, 14f));
+		confirmationText.setBorder(new EmptyBorder(2, 2, 2, 2));
+		confirmation.add(confirmationText, BorderLayout.NORTH);
+		int iconRows = Math.max(1, (iconGrid.getComponentCount() + 5) / 6);
+		JScrollPane iconScroll = new JScrollPane(iconGrid,
+			ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+			ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+		iconScroll.setPreferredSize(new Dimension(300, Math.min(240,
+			Math.max(48, iconRows * 42 + 8))));
+		confirmation.add(iconScroll, BorderLayout.CENTER);
+		int choice = JOptionPane.showConfirmDialog(
+			this,
+			confirmation,
+			"Move Hidden items to profile",
+			JOptionPane.YES_NO_OPTION,
+			JOptionPane.WARNING_MESSAGE);
+		if (choice != JOptionPane.YES_OPTION)
+		{
+			return;
+		}
+
+		plugin.replaceProfileDraftWithGlobalHiddenItems();
+		moveGlobalItemsOnSave = true;
+		autoSaveEditedProfile();
+	}
+
+	private JPanel createHiddenItemIconGrid(java.util.Set<Integer> itemIds)
+	{
+		List<Integer> sortedIds = new ArrayList<>(itemIds);
+		sortedIds.sort(Integer::compareTo);
+		Map<String, List<Integer>> groupedIds = new LinkedHashMap<>();
+		for (int itemId : sortedIds)
+		{
+			String key = plugin.isGroupItemsByName()
+				? normalizeItemName(plugin.getItemName(itemId))
+				: String.valueOf(itemId);
+			groupedIds.computeIfAbsent(key, ignored -> new ArrayList<>()).add(itemId);
+		}
+
+		JPanel iconGrid = new JPanel(new java.awt.GridLayout(0, 6, 4, 4));
+		iconGrid.setBackground(PANEL_BACKGROUND);
+		for (List<Integer> groupIds : groupedIds.values())
+		{
+			int itemId = groupIds.get(0);
+			JPanel cell = new JPanel(new BorderLayout());
+			cell.setBackground(PANEL_BACKGROUND);
+			cell.setPreferredSize(new Dimension(40, 36));
+			JLabel icon = new JLabel();
+			icon.setHorizontalAlignment(SwingConstants.CENTER);
+			icon.setPreferredSize(new Dimension(36, 36));
+			String itemName = plugin.getItemName(itemId);
+			icon.setToolTipText(itemName + " (IDs: " + formatIds(groupIds) + ")");
+			net.runelite.client.util.AsyncBufferedImage image = itemManager.getImage(itemId);
+			if (image != null)
+			{
+				image.addTo(icon);
+			}
+			cell.add(icon, BorderLayout.CENTER);
+			iconGrid.add(cell);
+		}
+		return iconGrid;
 	}
 
 	private void refreshBoundaryControls()
 	{
 		boolean editing = plugin.isProfileEditing();
-		selectBoundary.setText(plugin.isBoundarySelectionActive() ? "Finish" : "Select tiles");
-		selectBoundary.setToolTipText(plugin.isBoundarySelectionActive()
+		boolean loggedIn = plugin.isGameLoggedIn();
+		boolean selecting = plugin.isBoundarySelectionActive();
+		boolean polygon = plugin.isBoundaryPolygonMode();
+		drawTiles.setText(selecting && !polygon ? "Finish" : "Tiles");
+		drawPolygon.setText(selecting && polygon ? "Finish" : "Polygons");
+		drawTiles.setToolTipText(selecting && !polygon
 			? "Finish tile selection (Enter also finishes)"
-			: "Enter tile selection mode in the game scene");
-		selectBoundary.setEnabled(editing);
-		clearBoundary.setEnabled(editing && !plugin.isBoundarySelectionActive());
-		boundaryMessage.setText(editing ? plugin.getBoundarySelectionSummary() : "");
+			: "Draw or toggle individual tiles and rectangles");
+		drawPolygon.setToolTipText(selecting && polygon
+			? "Finish polygon selection (Enter also finishes)"
+			: "Draw a boundary by clicking polygon vertices");
+		drawTiles.setEnabled(editing && loggedIn && (!selecting || !polygon));
+		drawPolygon.setEnabled(editing && loggedIn && (!selecting || polygon));
+		clearBoundary.setEnabled(editing && loggedIn && !plugin.isBoundarySelectionActive());
+		if (!loggedIn && editing)
+		{
+			drawTiles.setToolTipText("Log in to draw tile boundaries");
+			drawPolygon.setToolTipText("Log in to draw polygon boundaries");
+			clearBoundary.setToolTipText("Log in to clear tile boundaries");
+		}
 	}
 
 	private void updateTabAvailability()
@@ -795,9 +1068,7 @@ class HideGroundItemsPanel extends PluginPanel
 		String query = profileSearchField.getText().trim();
 		if (query.isEmpty())
 		{
-			profileSearchResults.removeAll();
-			profileSearchResults.revalidate();
-			profileSearchResults.repaint();
+			showPopularItems();
 			return;
 		}
 		plugin.searchItems(query);
@@ -869,7 +1140,7 @@ class HideGroundItemsPanel extends PluginPanel
 		input.setBackground(PANEL_BACKGROUND);
 		JButton current = new JButton("+");
 		setActionButtonSize(current);
-		current.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
+		current.setForeground(ACTION_BLUE);
 		setActionButtonSymbol(current, "↓");
 		current.setToolTipText("Add the current packed Region ID");
 		current.addActionListener(e -> addCurrentRegionId(field));
@@ -897,6 +1168,38 @@ class HideGroundItemsPanel extends PluginPanel
 			regionIds.add(regionId);
 		}
 		field.setText(joinIds(regionIds));
+	}
+
+	private void toggleBoundarySelection(boolean polygon)
+	{
+		if (plugin.isBoundarySelectionActive())
+		{
+			if (plugin.isBoundaryPolygonMode() == polygon)
+			{
+				plugin.finishBoundarySelection();
+			}
+			return;
+		}
+
+		if (!plugin.beginBoundarySelection(polygon))
+		{
+			profileMessage.setText("Log in and open a profile editor before selecting tiles.");
+		}
+		refreshBoundaryControls();
+	}
+
+	private void confirmClearProfileBoundary()
+	{
+		int choice = JOptionPane.showConfirmDialog(
+			this,
+			"Clear all tile boundaries from this profile?",
+			"Clear tile boundaries",
+			JOptionPane.YES_NO_OPTION,
+			JOptionPane.WARNING_MESSAGE);
+		if (choice == JOptionPane.YES_OPTION)
+		{
+			plugin.clearProfileBoundary();
+		}
 	}
 
 	private static List<Integer> parseRegionIds(String value)
@@ -934,6 +1237,17 @@ class HideGroundItemsPanel extends PluginPanel
 		scrollPane.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
 		scrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
 		return scrollPane;
+	}
+
+	private void configureProfileItemScroll()
+	{
+		profileItemScroll.setBorder(null);
+		profileItemScroll.setBackground(PANEL_BACKGROUND);
+		profileItemScroll.setOpaque(false);
+		profileItemScroll.getViewport().setBackground(PANEL_BACKGROUND);
+		profileItemScroll.getViewport().setBorder(null);
+		profileItemScroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
+		profileItemScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
 	}
 
 	private static final class ScrollablePanel extends JPanel implements Scrollable
@@ -996,6 +1310,7 @@ class HideGroundItemsPanel extends PluginPanel
 		hideListed.setSelected(plugin.isHideListedItems());
 		hideGroundItemLabels.setSelected(plugin.isHideGroundItemLabels());
 		hideGroundItemsPluginItems.setSelected(plugin.isHideGroundItemsPluginItems());
+		showProfileHiddenItems.setSelected(plugin.isShowProfileHiddenItemsWhileEditing());
 		List<String> overlaps = plugin.getGroundItemsOverlaps();
 		if (plugin.isHideGroundItemLabels() && plugin.isGroundItemsPluginActive())
 		{
@@ -1124,7 +1439,13 @@ class HideGroundItemsPanel extends PluginPanel
 				}
 				else
 				{
-					plugin.addSearchItems(visibleResult.ids);
+					Set<Integer> globallyHidden = plugin.addSearchItems(visibleResult.ids);
+					if (!globallyHidden.isEmpty())
+					{
+						profileEditMessage.setText(globallyHidden.size() == visibleResult.ids.size()
+							? "This item is already in the global Hidden items list."
+							: "Some items are already in the global Hidden items list and were skipped.");
+					}
 				}
 				showSearchResults(results);
 			});
@@ -1203,7 +1524,11 @@ class HideGroundItemsPanel extends PluginPanel
 	private void searchAsYouType()
 	{
 		String value = itemField.getText().trim();
-		if (!value.isEmpty())
+		if (value.isEmpty())
+		{
+			showPopularItems();
+		}
+		else
 		{
 			try
 			{
@@ -1239,7 +1564,7 @@ class HideGroundItemsPanel extends PluginPanel
 		if (itemField.getText().trim().isEmpty())
 		{
 			searchTimer.stop();
-			showSearchResults(java.util.Collections.emptyList());
+			showPopularItems();
 		}
 	}
 
@@ -1253,8 +1578,43 @@ class HideGroundItemsPanel extends PluginPanel
 
 		searchTimer.stop();
 		itemField.setText("");
-		showSearchResults(java.util.Collections.emptyList());
+		showPopularItems();
 		itemField.requestFocusInWindow();
+	}
+
+	private void showPopularItems()
+	{
+		List<HideGroundItemsPlugin.ItemSearchResult> results = new ArrayList<>();
+		boolean namesMissing = false;
+		for (int itemId : POPULAR_ITEM_IDS)
+		{
+			String name = plugin.getItemName(itemId);
+			if ("Unknown item".equals(name))
+			{
+				namesMissing = true;
+			}
+			results.add(new HideGroundItemsPlugin.ItemSearchResult(name, Collections.singletonList(itemId)));
+		}
+		if (namesMissing)
+		{
+			plugin.resolveItemNames(POPULAR_ITEM_IDS);
+		}
+		showSearchResults(results);
+	}
+
+	void refreshPopularSearchResults()
+	{
+		if (!SwingUtilities.isEventDispatchThread())
+		{
+			SwingUtilities.invokeLater(this::refreshPopularSearchResults);
+			return;
+		}
+
+		if ((plugin.isProfileEditing() && profileSearchField.getText().trim().isEmpty())
+			|| (!plugin.isProfileEditing() && itemField.getText().trim().isEmpty()))
+		{
+			showPopularItems();
+		}
 	}
 
 	private static void setFixedRowSize(JPanel row)
@@ -1273,10 +1633,11 @@ class HideGroundItemsPanel extends PluginPanel
 		button.setPreferredSize(size);
 		button.setMaximumSize(size);
 		String symbol = button.getText();
-		if ("+".equals(symbol) || "-".equals(symbol) || "↓".equals(symbol))
+		if ("+".equals(symbol) || "-".equals(symbol))
 		{
 			setActionButtonSymbol(button, symbol);
 		}
+		setModernButtonStyle(button);
 	}
 
 	private static void setActionButtonSymbol(JButton button, String symbol)
@@ -1312,7 +1673,7 @@ class HideGroundItemsPanel extends PluginPanel
 			{
 				graphics2D.drawLine(centerX - 5, centerY, centerX + 5, centerY);
 			}
-			else if ("↓".equals(symbol))
+			else
 			{
 				graphics2D.drawLine(centerX, y + 2, centerX, y + 9);
 				graphics2D.drawLine(centerX, y + 9, centerX - 4, y + 5);
@@ -1337,11 +1698,61 @@ class HideGroundItemsPanel extends PluginPanel
 	private static void setSearchButtonSize(JButton button, int width)
 	{
 		Dimension size = new Dimension(width, 24);
-		button.setFont(button.getFont().deriveFont(11f));
+		button.setFont(button.getFont().deriveFont(Font.PLAIN, 12f));
 		button.setMargin(new java.awt.Insets(0, 2, 0, 2));
 		button.setMinimumSize(size);
 		button.setPreferredSize(size);
 		button.setMaximumSize(size);
+		setModernButtonStyle(button);
+	}
+
+	private static void setStretchableBoundaryButtonSize(JButton button, int minimumWidth)
+	{
+		button.setFont(button.getFont().deriveFont(Font.PLAIN, 12f));
+		button.setMargin(new java.awt.Insets(0, 2, 0, 2));
+		button.setMinimumSize(new Dimension(minimumWidth, 24));
+		button.setPreferredSize(new Dimension(minimumWidth, 24));
+		button.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
+		setModernButtonStyle(button);
+	}
+
+	private static void setBoldButtonFont(JButton button)
+	{
+		button.setFont(button.getFont().deriveFont(Font.BOLD, 12f));
+	}
+
+	private static void setModernButtonStyle(JButton button)
+	{
+		button.setFocusPainted(false);
+		button.setOpaque(true);
+		button.setContentAreaFilled(true);
+		button.setRolloverEnabled(true);
+		button.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+		button.setForeground(Color.WHITE);
+		button.setBorder(BorderFactory.createCompoundBorder(
+			BorderFactory.createLineBorder(ColorScheme.MEDIUM_GRAY_COLOR),
+			new EmptyBorder(0, 4, 0, 4)));
+		button.setMargin(new Insets(0, 4, 0, 4));
+		button.getModel().addChangeListener(event ->
+		{
+			javax.swing.ButtonModel model = (javax.swing.ButtonModel) event.getSource();
+			Color background = model.isPressed()
+				? ColorScheme.DARK_GRAY_COLOR
+				: model.isEnabled() && model.isRollover()
+					? ColorScheme.DARKER_GRAY_HOVER_COLOR
+					: ColorScheme.DARKER_GRAY_COLOR;
+			button.setBackground(background);
+		});
+	}
+
+	private static void setFullWidthProfileButtonSize(JButton button)
+	{
+		button.setFont(button.getFont().deriveFont(Font.BOLD, 11f));
+		button.setMargin(new java.awt.Insets(0, 2, 0, 2));
+		button.setMinimumSize(new Dimension(0, 24));
+		button.setPreferredSize(new Dimension(0, 24));
+		button.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
+		setModernButtonStyle(button);
 	}
 
 	private static String escape(String value)
@@ -1358,6 +1769,7 @@ class HideGroundItemsPanel extends PluginPanel
 	{
 		JLabel label = new JLabel("<html><div style='width: " + width + "px'>" + escape(name) + "</div></html>");
 		label.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		label.setFont(label.getFont().deriveFont(Font.BOLD, 13f));
 		label.setToolTipText(name + " (IDs: " + formatIds(itemIds) + ")");
 		label.setPreferredSize(new Dimension(width, 24));
 		return label;
@@ -1405,6 +1817,7 @@ class HideGroundItemsPanel extends PluginPanel
 		row.setBackground(PANEL_BACKGROUND);
 		JLabel label = new JLabel(text);
 		label.setForeground(ColorScheme.TEXT_COLOR);
+		label.setFont(label.getFont().deriveFont(Font.PLAIN, 13f));
 		label.setHorizontalAlignment(SwingConstants.LEFT);
 		row.add(label, BorderLayout.CENTER);
 		row.add(toggle, BorderLayout.EAST);
@@ -1418,6 +1831,7 @@ class HideGroundItemsPanel extends PluginPanel
 	{
 		JLabel header = new JLabel(text);
 		header.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		header.setFont(header.getFont().deriveFont(Font.PLAIN, 12f));
 		header.setBorder(new EmptyBorder(6, 2, 2, 2));
 		header.setVisible(false);
 		return header;
@@ -1440,7 +1854,7 @@ class HideGroundItemsPanel extends PluginPanel
 			{
 				Graphics2D g = (Graphics2D) graphics.create();
 				g.setColor(ColorScheme.LIGHT_GRAY_COLOR);
-				g.setFont(getFont().deriveFont(Font.ITALIC, 11f));
+				g.setFont(getFont().deriveFont(Font.ITALIC, 12f));
 				g.drawString(hint, getInsets().left, getBaseline(getWidth(), getHeight()));
 				g.dispose();
 			}
