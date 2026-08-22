@@ -35,10 +35,10 @@ Hides the 3D models of all or specific ground items.
 
 ## Custom profiles
 
-Profiles can be imported from the Profiles tab by copying the JSON below
-and selecting **Import** inside the plugins sidepanel.
+Profiles of hidden item presets can be exported or imported.
+You can copy to export, or select **Import** inside the plugins sidepanel. Profiles can be game-wide or just applied to specific regions.
 
-These profile templates below hide some common drops in specific areas.
+These profile templates below are some working examples that you can copy and import to hide some common drops in specific areas.
 
 ### Araxytes
 
