@@ -127,6 +127,9 @@ public class HideGroundItemsPlugin extends Plugin
 	@Inject
 	private HideGroundItemsModelOverlay modelOverlay;
 
+	@Inject
+	private HideGroundItemsControlsOverlay controlsOverlay;
+
 	private NavigationButton navigationButton;
 	private volatile Set<Integer> hiddenItemIds = Collections.emptySet();
 	private volatile Set<Integer> globalHiddenItemIds = Collections.emptySet();
@@ -442,6 +445,7 @@ public class HideGroundItemsPlugin extends Plugin
 		keyManager.registerKeyListener(revealHiddenItemsHotkeyListener);
 		renderCallbackManager.register(renderCallback);
 		overlayManager.add(modelOverlay);
+		overlayManager.add(controlsOverlay);
 		trackCurrentGroundItems();
 		updateGroundItemLabels();
 
@@ -464,6 +468,7 @@ public class HideGroundItemsPlugin extends Plugin
 		keyManager.unregisterKeyListener(revealHiddenItemsHotkeyListener);
 		renderCallbackManager.unregister(renderCallback);
 		overlayManager.remove(modelOverlay);
+		overlayManager.remove(controlsOverlay);
 		revealHiddenItemsHotkeyPressed = false;
 		clearRevealItemHitboxes();
 		trackedGroundItems.clear();

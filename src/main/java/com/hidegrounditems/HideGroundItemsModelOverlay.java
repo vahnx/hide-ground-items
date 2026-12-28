@@ -26,6 +26,8 @@ import net.runelite.client.ui.overlay.OverlayPosition;
 final class HideGroundItemsModelOverlay extends Overlay
 {
 	private static final double DEFAULT_JAGEX_BRIGHTNESS = 0.8d;
+	/** Face transparencies from this value up are invisible in the client. */
+	private static final int INVISIBLE_TRANSPARENCY = 254;
 
 	private final HideGroundItemsPlugin plugin;
 	private final TextComponent textComponent = new TextComponent();
@@ -36,12 +38,14 @@ final class HideGroundItemsModelOverlay extends Overlay
 		this.plugin = plugin;
 		setPosition(OverlayPosition.DYNAMIC);
 		setLayer(net.runelite.client.ui.overlay.OverlayLayer.ABOVE_SCENE);
+		// These models stand in for scene items, so labels and other scene overlays
+		// (such as the Ground Items plugin) must be drawn on top of them.
+		setPriority(PRIORITY_LOW);
 	}
 
 	@Override
 	public Dimension render(Graphics2D graphics)
 	{
-		renderBoundarySelection(graphics);
 		Set<TileItem> items = plugin.getTrackedGroundItems();
 		for (TileItem item : items)
 		{
@@ -72,6 +76,13 @@ final class HideGroundItemsModelOverlay extends Overlay
 				drawModel(graphics, model, layer);
 			}
 		}
+		return null;
+	}
+
+	/** Draws the interactive controls, which must stay above other scene overlays. */
+	void renderControls(Graphics2D graphics)
+	{
+		renderBoundarySelection(graphics);
 		if (plugin.isRevealHiddenItemsHotkeyPressed())
 		{
 			renderRevealLabels(graphics);
@@ -80,7 +91,6 @@ final class HideGroundItemsModelOverlay extends Overlay
 		{
 			plugin.clearRevealItemHitboxes();
 		}
-		return null;
 	}
 
 	private void renderRevealLabels(Graphics2D graphics)
@@ -346,6 +356,8 @@ final class HideGroundItemsModelOverlay extends Overlay
 		int[] colors2 = model.getFaceColors2();
 		int[] colors3 = model.getFaceColors3();
 		short[] faceTextures = model.getFaceTextures();
+		byte[] faceTransparencies = model.getFaceTransparencies();
+		byte modelTransparency = model.getTransparency();
 		int[] faceOrder = sortFacesBackToFront(model, layer, vertexCount, indices1, indices2, indices3);
 		net.runelite.api.TextureProvider textureProvider = plugin.getClient().getTextureProvider();
 		double brightness = textureProvider == null ? DEFAULT_JAGEX_BRIGHTNESS : textureProvider.getBrightness();
@@ -359,6 +371,14 @@ final class HideGroundItemsModelOverlay extends Overlay
 			{
 				continue;
 			}
+			// Many item models contain an invisible quad that enlarges their click area.
+			// Its colour is black, so drawing it would show as a black square.
+			int transparency = faceTransparency(modelTransparency,
+				faceTransparencies == null ? 0 : faceTransparencies[face] & 0xff);
+			if (transparency >= INVISIBLE_TRANSPARENCY)
+			{
+				continue;
+			}
 			if (color3 == -1)
 			{
 				color2 = color3 = color1;
@@ -369,17 +389,27 @@ final class HideGroundItemsModelOverlay extends Overlay
 				color2 = applyModelOverride(color2, model);
 				color3 = applyModelOverride(color3, model);
 			}
+			else if (textureProvider != null)
+			{
+				int textureColor = textureProvider.getDefaultColor(faceTextures[face]);
+				color1 = applyTextureLight(textureColor, color1);
+				color2 = applyTextureLight(textureColor, color2);
+				color3 = applyTextureLight(textureColor, color3);
+			}
 
 			int a = indices1[face];
 			int b = indices2[face];
 			int c = indices3[face];
 			if (!validPoint(screenX[a], screenY[a]) || !validPoint(screenX[b], screenY[b])
-				|| !validPoint(screenX[c], screenY[c]))
+				|| !validPoint(screenX[c], screenY[c])
+				|| !isFrontFacing(screenX[a], screenY[a], screenX[b], screenY[b], screenX[c], screenY[c]))
 			{
 				continue;
 			}
 
-			graphics.setColor(averageColor(color1, color2, color3, brightness));
+			Color color = averageColor(color1, color2, color3, brightness);
+			graphics.setColor(transparency == 0 ? color
+				: new Color(color.getRed(), color.getGreen(), color.getBlue(), 255 - transparency));
 			graphics.fillPolygon(new Polygon(
 				new int[]{screenX[a], screenX[b], screenX[c]},
 				new int[]{screenY[a], screenY[b], screenY[c]}, 3));
@@ -425,8 +455,9 @@ final class HideGroundItemsModelOverlay extends Overlay
 		for (int vertex = 0; vertex < vertexCount; vertex++)
 		{
 			float x = verticesX[vertex] + centerX;
-			float y = verticesY[vertex] + centerY;
-			float z = verticesZ[vertex] + centerZ;
+			// Model Y is height, which is the scene's Z axis.
+			float y = verticesZ[vertex] + centerY;
+			float z = verticesY[vertex] + centerZ;
 			float cameraY1 = y * yawCos - x * yawSin;
 			depths[vertex] = cameraY1 * pitchCos + z * pitchSin;
 		}
@@ -482,6 +513,34 @@ final class HideGroundItemsModelOverlay extends Overlay
 			lightness += amount * (overrideLightness - lightness) >> 7;
 		}
 		return (hue << 10 | saturation << 7 | lightness) & 0xffff;
+	}
+
+	/** Combines whole-model and per-face transparency the same way RuneLite's GPU plugin does. */
+	static int faceTransparency(byte modelTransparency, int faceTransparency)
+	{
+		if (modelTransparency == -1)
+		{
+			return 255;
+		}
+		int amount = modelTransparency & 0xff;
+		if (amount > 0 && faceTransparency < 253)
+		{
+			return faceTransparency + ((253 - faceTransparency) * amount >> 8);
+		}
+		return faceTransparency;
+	}
+
+	/** Textured faces store only a 0-127 light level, so tint the texture's average colour with it. */
+	static int applyTextureLight(int textureColor, int light)
+	{
+		int lightness = (textureColor & 127) * (light & 127) / 127;
+		return (textureColor & 0xff80) | lightness;
+	}
+
+	/** The client does not draw faces that point away from the camera. */
+	static boolean isFrontFacing(int ax, int ay, int bx, int by, int cx, int cy)
+	{
+		return (long) (ax - bx) * (cy - by) - (long) (cx - bx) * (ay - by) > 0;
 	}
 
 	private static boolean validPoint(int x, int y)

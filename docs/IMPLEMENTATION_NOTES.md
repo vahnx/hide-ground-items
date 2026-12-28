@@ -30,6 +30,16 @@ items can appear above NPCs, multicannons, rocks, or other scene decorations in
 some situations. Fixing that would require a lower-level renderer hook outside the
 supported plugin API.
 
+Within that layer the models use the lowest overlay priority, so Ground Items labels and
+other scene overlays draw on top of them. The boundary editor and reveal controls live in
+`HideGroundItemsControlsOverlay` at the default priority so they are not pushed underneath.
+
+The redraw must skip faces with a transparency of 254 or 255. Many item models (potions,
+for example) contain an invisible black quad that enlarges their click area; drawing it
+produces a black square under the item. Partially transparent faces are drawn with alpha,
+and textured faces use the texture's average colour because their own colour values only
+hold a light level.
+
 ## Performance
 
 - Ground items are tracked through spawn/despawn events and maintained collections;
